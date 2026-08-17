@@ -41,22 +41,38 @@ SAFE_BUILTINS = {
 }
 
 
+PROHIBITED_NAMES = {
+    "eval", "exec", "compile", "open", "input", "globals", "locals", "__import__",
+    "getattr", "setattr", "delattr", "vars", "dir", "help", "breakpoint", "exit", "quit",
+    "system", "popen", "spawn", "subprocess", "os", "sys", "socket", "requests", "httpx",
+    "shutil", "builtins", "__builtins__"
+}
+
+
 def is_safe_code(code_str: str) -> Tuple[bool, Optional[str]]:
-    """Inspect AST to verify code contains no dangerous calls or imports."""
+    """Inspect AST to verify code contains no dangerous calls, imports, reflection, or dunder accesses."""
     try:
         tree = ast.parse(code_str)
     except SyntaxError as e:
         return False, f"Syntax Error: {e}"
 
     for node in ast.walk(tree):
+        # 1. Block all import mechanisms
         if isinstance(node, (ast.Import, ast.ImportFrom)):
-            return False, "Dynamic imports are prohibited in sandbox."
+            return False, "Security Violation: Dynamic imports are strictly prohibited in the analytical sandbox."
+
+        # 2. Block all private/dunder attribute accesses (e.g., .__class__, .__subclasses__, .__globals__)
         if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
-            return False, f"Access to private attribute '{node.attr}' is prohibited."
-        if isinstance(node, ast.Name) and node.id in [
-            "eval", "exec", "compile", "open", "input", "globals", "locals", "__import__"
-        ]:
-            return False, f"Call to '{node.id}' is prohibited."
+            return False, f"Security Violation: Access to private attribute '{node.attr}' is prohibited."
+
+        # 3. Block access to dangerous built-ins or system modules
+        if isinstance(node, ast.Name) and (node.id in PROHIBITED_NAMES or node.id.startswith("__")):
+            return False, f"Security Violation: Identifier '{node.id}' is prohibited in the analytical sandbox."
+
+        # 4. Block string literal injection of dunder keys (e.g. obj['__class__'] or getattr(x, '__globals__'))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if any(d in node.value for d in ["__class__", "__subclasses__", "__globals__", "__builtins__", "__import__", "__mro__", "__bases__"]):
+                return False, "Security Violation: Prohibited dunder reflection pattern detected in string literal."
 
     return True, None
 
