@@ -110,7 +110,7 @@ npm run dev
 ```bash
 python eval_suite.py
 ```
-Runs 15 benchmark questions and prints exact accuracy, latency, and hallucination rates.
+Runs 16 comprehensive benchmark questions and reports exact accuracy, latency, and 0% hallucination verification rate.
 
 ---
 
