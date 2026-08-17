@@ -264,138 +264,149 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
     llm_plan = state.get("llm_plan")
     chart_data = None
 
-    # Step 2.1: If LLM produced a tool plan, execute it
-    if llm_plan and "tool" in llm_plan:
-        tool_name = llm_plan["tool"]
-        tool_args = llm_plan.get("args", {})
+    # Step 2.1: If LLM produced one or more tool calls, execute all of them sequentially
+    if llm_plan and ("tool_calls" in llm_plan or "tool" in llm_plan):
+        tool_calls = llm_plan.get("tool_calls", [])
+        if not tool_calls and "tool" in llm_plan:
+            tool_calls = [{"tool": llm_plan["tool"], "args": llm_plan.get("args", {})}]
 
-        try:
-            if tool_name == "predict_churn_risk":
-                cid = tool_args.get("customer_id") or _extract_customer_id(q)
-                overrides = tool_args.get("overrides") or _extract_what_if_overrides(q)
-                res = predict_churn_risk(customer_id=cid, overrides=overrides)
-                trace.append({
-                    "tool": "predict_churn_risk" if not overrides else "predict_churn_risk (what-if)",
-                    "input": {"customer_id": cid, "overrides": overrides},
-                    "result": res,
-                    "success": True,
-                })
-                if overrides and "what_if_simulation" in res:
-                    chart_data = {
-                        "type": "bar",
-                        "title": f"Risk Score Comparison for {cid}",
-                        "labels": ["Baseline Risk", "Projected Risk with Changes"],
-                        "data": [
-                            round(res["risk_score"] * 100, 1),
-                            round(res["what_if_simulation"]["projected_risk_score"] * 100, 1),
-                        ],
-                        "unit": "%",
-                    }
-            elif tool_name == "get_top_risk_customers":
-                limit = int(tool_args.get("limit", 10))
-                top_customers = get_top_risk_customers(limit=limit)
-                trace.append({
-                    "tool": "get_top_risk_customers",
-                    "input": {"limit": limit},
-                    "result": top_customers,
-                    "success": True,
-                })
-                chart_data = {
-                    "type": "bar",
-                    "title": "Top High-Risk Customers Churn Probability",
-                    "labels": [c["customer_id"] for c in top_customers[:5]],
-                    "data": [round(c["risk_score"] * 100, 1) for c in top_customers[:5]],
-                    "unit": "%",
-                }
-            elif tool_name == "get_best_customers":
-                limit = int(tool_args.get("limit", 5))
-                sort_by = tool_args.get("sort_by", "highest_spend")
-                best_custs = get_best_customers(limit=limit, sort_by=sort_by)
-                trace.append({"tool": "get_best_customers", "input": {"limit": limit, "sort_by": sort_by}, "result": best_custs, "success": True})
-                chart_data = {
-                    "type": "bar",
-                    "title": "Top High-Value Customers Lifetime Spend ($)",
-                    "labels": [c["customer_id"] for c in best_custs],
-                    "data": [c["TotalCharges"] for c in best_custs],
-                    "unit": "$",
-                }
-            elif tool_name == "get_customer_cohort_analysis":
-                cohort_res = get_customer_cohort_analysis()
-                trace.append({"tool": "get_customer_cohort_analysis", "result": cohort_res, "success": True})
-                chart_data = {
-                    "type": "bar",
-                    "title": "Tenure Cohort Churn Rate Decay (%)",
-                    "labels": [c["tenure_cohort"] for c in cohort_res["cohorts"]],
-                    "data": [c["churn_rate"] for c in cohort_res["cohorts"]],
-                    "unit": "%",
-                }
-            elif tool_name == "get_global_feature_importance":
-                top_k = int(tool_args.get("top_k", 10))
-                imp_res = get_global_feature_importance(top_k=top_k)
-                trace.append({"tool": "get_global_feature_importance", "input": {"top_k": top_k}, "result": imp_res, "success": True})
-                chart_data = {
-                    "type": "bar",
-                    "title": "Top Churn Risk Drivers (Log-Odds Impact)",
-                    "labels": [f["feature"] for f in imp_res["top_risk_increasing_features"][:5]],
-                    "data": [f["log_odds_coefficient"] for f in imp_res["top_risk_increasing_features"][:5]],
-                    "unit": "coeff",
-                }
-            elif tool_name == "get_segment_comparison":
-                col_a = tool_args.get("col_a") or _resolve_target_column(q_lower) or "Contract"
-                col_b = tool_args.get("col_b")
-                comp_res = get_segment_comparison(col_a, col_b)
-                trace.append({"tool": "get_segment_comparison", "input": {"col_a": col_a, "col_b": col_b}, "result": comp_res, "success": True})
-                chart_data = {
-                    "type": "bar",
-                    "title": f"Churn Rate by {col_a}",
-                    "labels": [str(c[col_a]) for c in comp_res["comparison_table"][:5]],
-                    "data": [c["churn_rate"] for c in comp_res["comparison_table"][:5]],
-                    "unit": "%",
-                }
-            elif tool_name == "get_feature_correlation_matrix":
-                corr_res = get_feature_correlation_matrix()
-                trace.append({"tool": "get_feature_correlation_matrix", "result": corr_res, "success": True})
-            elif tool_name == "get_bivariate_cross_tab":
-                row_col = tool_args.get("row_col", "Contract")
-                col_col = tool_args.get("col_col", "InternetService")
-                cross_res = get_bivariate_cross_tab(row_col, col_col)
-                trace.append({"tool": "get_bivariate_cross_tab", "input": {"row_col": row_col, "col_col": col_col}, "result": cross_res, "success": True})
-            elif tool_name == "get_revenue_risk_trend":
-                rev_res = get_revenue_risk_trend()
-                trace.append({"tool": "get_revenue_risk_trend", "result": rev_res, "success": True})
-                chart_data = {
-                    "type": "pie",
-                    "title": "Monthly Revenue at Risk Breakdown",
-                    "labels": [c["Contract"] for c in rev_res["contract_breakdown"]],
-                    "data": [c["churned_monthly_revenue"] for c in rev_res["contract_breakdown"]],
-                    "unit": "$",
-                }
-            elif tool_name == "get_column_distribution":
-                col = tool_args.get("column") or _resolve_target_column(q_lower) or "Contract"
-                dist_res = get_column_distribution(col)
-                trace.append({"tool": "get_column_distribution", "input": {"column": col}, "result": dist_res, "success": True})
-                if dist_res.get("type") == "categorical":
-                    chart_data = {
-                        "type": "bar",
-                        "title": f"Churn Rate by {col}",
-                        "labels": [d[col] for d in dist_res["distribution"]],
-                        "data": [d["churn_rate"] for d in dist_res["distribution"]],
-                        "unit": "%",
-                    }
-            elif tool_name == "run_restricted_pandas":
-                code = tool_args.get("code", "")
-                p_res = run_restricted_pandas(code)
-                trace.append({"tool": "run_restricted_pandas", "input": {"code": code}, "result": p_res.get("result"), "success": p_res.get("success", False)})
-            elif tool_name in ["get_dataset_metadata", "system_greeting"]:
-                meta = get_dataset_metadata()
-                trace.append({"tool": tool_name, "result": meta, "success": True})
-            else:
-                meta = get_dataset_metadata()
-                trace.append({"tool": "get_dataset_metadata", "result": meta, "success": True})
+        for tool_call in tool_calls:
+            tool_name = tool_call.get("tool")
+            tool_args = tool_call.get("args", {})
 
-            return {"execution_trace": trace, "chart_data": chart_data}
-        except Exception as e:
-            trace.append({"tool": tool_name, "error": str(e), "success": False})
+            try:
+                if tool_name == "predict_churn_risk":
+                    cid = tool_args.get("customer_id") or _extract_customer_id(q)
+                    overrides = tool_args.get("overrides") or _extract_what_if_overrides(q)
+                    res = predict_churn_risk(customer_id=cid, overrides=overrides)
+                    trace.append({
+                        "tool": "predict_churn_risk" if not overrides else "predict_churn_risk (what-if)",
+                        "input": {"customer_id": cid, "overrides": overrides},
+                        "result": res,
+                        "success": True,
+                    })
+                    if overrides and "what_if_simulation" in res and chart_data is None:
+                        chart_data = {
+                            "type": "bar",
+                            "title": f"Risk Score Comparison for {cid}",
+                            "labels": ["Baseline Risk", "Projected Risk with Changes"],
+                            "data": [
+                                round(res["risk_score"] * 100, 1),
+                                round(res["what_if_simulation"]["projected_risk_score"] * 100, 1),
+                            ],
+                            "unit": "%",
+                        }
+                elif tool_name == "get_top_risk_customers":
+                    limit = int(tool_args.get("limit", 10))
+                    top_customers = get_top_risk_customers(limit=limit)
+                    trace.append({
+                        "tool": "get_top_risk_customers",
+                        "input": {"limit": limit},
+                        "result": top_customers,
+                        "success": True,
+                    })
+                    if chart_data is None:
+                        chart_data = {
+                            "type": "bar",
+                            "title": "Top High-Risk Customers Churn Probability",
+                            "labels": [c["customer_id"] for c in top_customers[:5]],
+                            "data": [round(c["risk_score"] * 100, 1) for c in top_customers[:5]],
+                            "unit": "%",
+                        }
+                elif tool_name == "get_best_customers":
+                    limit = int(tool_args.get("limit", 5))
+                    sort_by = tool_args.get("sort_by", "highest_spend")
+                    best_custs = get_best_customers(limit=limit, sort_by=sort_by)
+                    trace.append({"tool": "get_best_customers", "input": {"limit": limit, "sort_by": sort_by}, "result": best_custs, "success": True})
+                    if chart_data is None:
+                        chart_data = {
+                            "type": "bar",
+                            "title": "Top High-Value Customers Lifetime Spend ($)",
+                            "labels": [c["customer_id"] for c in best_custs],
+                            "data": [c["TotalCharges"] for c in best_custs],
+                            "unit": "$",
+                        }
+                elif tool_name == "get_customer_cohort_analysis":
+                    cohort_res = get_customer_cohort_analysis()
+                    trace.append({"tool": "get_customer_cohort_analysis", "result": cohort_res, "success": True})
+                    if chart_data is None:
+                        chart_data = {
+                            "type": "bar",
+                            "title": "Tenure Cohort Churn Rate Decay (%)",
+                            "labels": [c["tenure_cohort"] for c in cohort_res["cohorts"]],
+                            "data": [c["churn_rate"] for c in cohort_res["cohorts"]],
+                            "unit": "%",
+                        }
+                elif tool_name == "get_global_feature_importance":
+                    top_k = int(tool_args.get("top_k", 10))
+                    imp_res = get_global_feature_importance(top_k=top_k)
+                    trace.append({"tool": "get_global_feature_importance", "input": {"top_k": top_k}, "result": imp_res, "success": True})
+                    if chart_data is None:
+                        chart_data = {
+                            "type": "bar",
+                            "title": "Top Churn Risk Drivers (Log-Odds Impact)",
+                            "labels": [f["feature"] for f in imp_res["top_risk_increasing_features"][:5]],
+                            "data": [f["log_odds_coefficient"] for f in imp_res["top_risk_increasing_features"][:5]],
+                            "unit": "coeff",
+                        }
+                elif tool_name == "get_segment_comparison":
+                    col_a = tool_args.get("col_a") or _resolve_target_column(q_lower) or "Contract"
+                    col_b = tool_args.get("col_b")
+                    comp_res = get_segment_comparison(col_a, col_b)
+                    trace.append({"tool": "get_segment_comparison", "input": {"col_a": col_a, "col_b": col_b}, "result": comp_res, "success": True})
+                    if chart_data is None:
+                        chart_data = {
+                            "type": "bar",
+                            "title": f"Churn Rate by {col_a}",
+                            "labels": [str(c[col_a]) for c in comp_res["comparison_table"][:5]],
+                            "data": [c["churn_rate"] for c in comp_res["comparison_table"][:5]],
+                            "unit": "%",
+                        }
+                elif tool_name == "get_feature_correlation_matrix":
+                    corr_res = get_feature_correlation_matrix()
+                    trace.append({"tool": "get_feature_correlation_matrix", "result": corr_res, "success": True})
+                elif tool_name == "get_bivariate_cross_tab":
+                    row_col = tool_args.get("row_col", "Contract")
+                    col_col = tool_args.get("col_col", "InternetService")
+                    cross_res = get_bivariate_cross_tab(row_col, col_col)
+                    trace.append({"tool": "get_bivariate_cross_tab", "input": {"row_col": row_col, "col_col": col_col}, "result": cross_res, "success": True})
+                elif tool_name == "get_revenue_risk_trend":
+                    rev_res = get_revenue_risk_trend()
+                    trace.append({"tool": "get_revenue_risk_trend", "result": rev_res, "success": True})
+                    if chart_data is None:
+                        chart_data = {
+                            "type": "pie",
+                            "title": "Monthly Revenue at Risk Breakdown",
+                            "labels": [c["Contract"] for c in rev_res["contract_breakdown"]],
+                            "data": [c["churned_monthly_revenue"] for c in rev_res["contract_breakdown"]],
+                            "unit": "$",
+                        }
+                elif tool_name == "get_column_distribution":
+                    col = tool_args.get("column") or _resolve_target_column(q_lower) or "Contract"
+                    dist_res = get_column_distribution(col)
+                    trace.append({"tool": "get_column_distribution", "input": {"column": col}, "result": dist_res, "success": True})
+                    if dist_res.get("type") == "categorical" and chart_data is None:
+                        chart_data = {
+                            "type": "bar",
+                            "title": f"Churn Rate by {col}",
+                            "labels": [d[col] for d in dist_res["distribution"]],
+                            "data": [d["churn_rate"] for d in dist_res["distribution"]],
+                            "unit": "%",
+                        }
+                elif tool_name == "run_restricted_pandas":
+                    code = tool_args.get("code", "")
+                    p_res = run_restricted_pandas(code)
+                    trace.append({"tool": "run_restricted_pandas", "input": {"code": code}, "result": p_res.get("result"), "success": p_res.get("success", False)})
+                elif tool_name in ["get_dataset_metadata", "system_greeting"]:
+                    meta = get_dataset_metadata()
+                    trace.append({"tool": tool_name, "result": meta, "success": True})
+                else:
+                    meta = get_dataset_metadata()
+                    trace.append({"tool": "get_dataset_metadata", "result": meta, "success": True})
+            except Exception as e:
+                trace.append({"tool": tool_name, "error": str(e), "success": False})
+
+        if trace:
             return {"execution_trace": trace, "chart_data": chart_data}
 
     # Step 2.2: Deterministic Tool Router Fallback
@@ -438,6 +449,13 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
                 "result": pred_res,
                 "success": True,
             })
+            # If query also asks about revenue or cohorts, execute companion tools
+            if any(k in q_lower for k in ["revenue", "financial", "mrr", "money", "dollar", "loss"]):
+                rev_res = get_revenue_risk_trend()
+                trace.append({"tool": "get_revenue_risk_trend", "result": rev_res, "success": True})
+            if any(k in q_lower for k in ["cohort", "retention curve", "tenure curve", "decay", "lifecycle"]):
+                cohort_res = get_customer_cohort_analysis()
+                trace.append({"tool": "get_customer_cohort_analysis", "result": cohort_res, "success": True})
         except Exception as e:
             trace.append({"tool": "predict_churn_risk", "error": str(e), "success": False})
     elif any(k in q_lower for k in ["best customer", "top customer", "loyal", "highest spend", "most valuable", "top ltv", "highest value"]):

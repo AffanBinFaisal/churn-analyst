@@ -135,20 +135,23 @@ def call_llm(
 
 
 def plan_with_llm(question: str) -> Optional[Dict[str, Any]]:
-    """Use LLM to interpret user query and generate structured plan and tool calls."""
+    """Use LLM to interpret user query and generate structured multi-tool plan and calls."""
     if not is_llm_available():
         return None
 
     system_prompt = (
         "You are the Planner Node for an Autonomous Data Analyst Agent.\n"
-        "Analyze the user's question and select the exact tool and parameters to run.\n\n"
+        "Analyze the user's question and select ONE OR MORE tools and parameters needed to comprehensively answer the question.\n"
+        "IMPORTANT: If the user asks a multi-part question (e.g. asking for customer risk AND revenue trend AND cohort curves), return ALL corresponding tools in the 'tool_calls' array so they are executed together in one go.\n\n"
         f"{AVAILABLE_TOOLS_SPEC}\n\n"
         "OUTPUT FORMAT (STRICT JSON ONLY, no other text):\n"
         "```json\n"
         "{\n"
         '  "plan_steps": ["1. ...", "2. ..."],\n'
-        '  "tool": "predict_churn_risk|get_top_risk_customers|get_best_customers|get_global_feature_importance|get_revenue_risk_trend|get_customer_cohort_analysis|get_segment_comparison|get_feature_correlation_matrix|get_bivariate_cross_tab|get_column_distribution|run_restricted_pandas|get_dataset_metadata|system_greeting",\n'
-        '  "args": { ... }\n'
+        '  "tool_calls": [\n'
+        '    {"tool": "predict_churn_risk", "args": {"customer_id": "7590-VHVEG"}},\n'
+        '    {"tool": "get_revenue_risk_trend", "args": {}}\n'
+        '  ]\n'
         "}\n"
         "```"
     )
@@ -158,7 +161,7 @@ def plan_with_llm(question: str) -> Optional[Dict[str, Any]]:
         {"role": "user", "content": f"User Question: {question}"},
     ]
 
-    raw_response = call_llm(messages, temperature=0.0, max_tokens=600)
+    raw_response = call_llm(messages, temperature=0.0, max_tokens=700)
     if not raw_response:
         return None
 
@@ -167,7 +170,10 @@ def plan_with_llm(question: str) -> Optional[Dict[str, Any]]:
         if match:
             clean_json = match.group(0).strip()
             parsed = json.loads(clean_json)
-            if "plan_steps" in parsed and "tool" in parsed:
+            # Normalize single-tool format to tool_calls list
+            if "tool" in parsed and "tool_calls" not in parsed:
+                parsed["tool_calls"] = [{"tool": parsed["tool"], "args": parsed.get("args", {})}]
+            if "plan_steps" in parsed and "tool_calls" in parsed and len(parsed["tool_calls"]) > 0:
                 return parsed
     except Exception as exc:
         print(f"[LLM Planner Parse Warning]: {exc}")
