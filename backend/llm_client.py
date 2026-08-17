@@ -1,7 +1,7 @@
 """LLM Client Integration for OpenRouter & Groq API.
 
-Provides dynamic LLM multi-step planning, tool parameter generation, and grounded
-response synthesis with graceful fallback to deterministic analysis.
+Provides dynamic LLM multi-step planning, tool parameter generation, and natural-language
+response synthesis with strict ground-truth verification against execution traces.
 """
 from __future__ import annotations
 
@@ -33,6 +33,13 @@ AVAILABLE TOOLS:
    - for greetings ("hi", "hello", "who are you")
 """
 
+FREE_MODELS_POOL = [
+    "openrouter/free",
+    "openai/gpt-oss-20b:free",
+    "nvidia/nemotron-3-nano-30b-a3b:free",
+    "z-ai/glm-5.2:free",
+]
+
 
 def is_llm_available() -> bool:
     """Check if an active API key is configured."""
@@ -42,10 +49,10 @@ def is_llm_available() -> bool:
 
 def call_llm(
     messages: List[Dict[str, str]],
-    temperature: float = 0.1,
-    max_tokens: int = 1000,
+    temperature: float = 0.3,
+    max_tokens: int = 1200,
 ) -> Optional[str]:
-    """Dispatch chat completion call to OpenRouter or Groq."""
+    """Dispatch chat completion call to OpenRouter or Groq with automatic model cascade."""
     load_dotenv()
     openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
@@ -62,36 +69,27 @@ def call_llm(
             "X-Title": "Adept Autonomous Data Analyst",
             "Content-Type": "application/json",
         }
-        model = os.getenv("DEFAULT_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip()
-        if model == "llama-3.3-70b-versatile":
-            model = "meta-llama/llama-3.3-70b-instruct:free"
+        
+        preferred_model = os.getenv("DEFAULT_MODEL", "openrouter/free").strip()
+        models_to_try = [preferred_model] + [m for m in FREE_MODELS_POOL if m != preferred_model]
 
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-
-        try:
-            with httpx.Client(timeout=25.0) as client:
-                res = client.post(url, headers=headers, json=payload)
-                if res.status_code == 200:
-                    data = res.json()
-                    return data["choices"][0]["message"]["content"].strip()
-                else:
-                    # Fallback to secondary model if primary free tier has capacity issue
-                    fallback_payload = {
-                        "model": "google/gemma-2-9b-it:free",
+        with httpx.Client(timeout=25.0) as client:
+            for model_candidate in models_to_try:
+                try:
+                    payload = {
+                        "model": model_candidate,
                         "messages": messages,
                         "temperature": temperature,
                         "max_tokens": max_tokens,
                     }
-                    res2 = client.post(url, headers=headers, json=fallback_payload)
-                    if res2.status_code == 200:
-                        return res2.json()["choices"][0]["message"]["content"].strip()
-        except Exception as exc:
-            print(f"[LLM Client Warning] OpenRouter request failed: {exc}.")
+                    res = client.post(url, headers=headers, json=payload)
+                    if res.status_code == 200:
+                        data = res.json()
+                        choices = data.get("choices", [])
+                        if choices:
+                            return choices[0]["message"]["content"].strip()
+                except Exception:
+                    continue
 
     # Priority 2: Groq
     if groq_key:
@@ -112,7 +110,9 @@ def call_llm(
                 res = client.post(url, headers=headers, json=payload)
                 if res.status_code == 200:
                     data = res.json()
-                    return data["choices"][0]["message"]["content"].strip()
+                    choices = data.get("choices", [])
+                    if choices:
+                        return choices[0]["message"]["content"].strip()
         except Exception as exc:
             print(f"[LLM Client Warning] Groq request failed: {exc}.")
 
@@ -128,7 +128,7 @@ def plan_with_llm(question: str) -> Optional[Dict[str, Any]]:
         "You are the Planner Node for an Autonomous Data Analyst Agent.\n"
         "Analyze the user's question and select the exact tool and parameters to run.\n\n"
         f"{AVAILABLE_TOOLS_SPEC}\n\n"
-        "OUTPUT FORMAT (STRICT JSON ONLY):\n"
+        "OUTPUT FORMAT (STRICT JSON ONLY, no other text):\n"
         "```json\n"
         "{\n"
         '  "plan_steps": ["1. ...", "2. ..."],\n'
@@ -143,12 +143,11 @@ def plan_with_llm(question: str) -> Optional[Dict[str, Any]]:
         {"role": "user", "content": f"User Question: {question}"},
     ]
 
-    raw_response = call_llm(messages, temperature=0.0, max_tokens=500)
+    raw_response = call_llm(messages, temperature=0.0, max_tokens=600)
     if not raw_response:
         return None
 
     try:
-        # Extract JSON from code fences or raw string
         clean_json = raw_response
         if "```json" in clean_json:
             clean_json = clean_json.split("```json")[1].split("```")[0].strip()
@@ -167,7 +166,7 @@ def plan_with_llm(question: str) -> Optional[Dict[str, Any]]:
 def synthesize_with_llm(
     question: str, execution_trace: List[Dict[str, Any]], plan_steps: List[str]
 ) -> Optional[str]:
-    """Synthesize response using LLM grounded strictly on computed data trace."""
+    """Synthesize dynamic natural-language response using LLM grounded strictly on computed data trace."""
     if not is_llm_available() or not execution_trace:
         return None
 
@@ -175,20 +174,21 @@ def synthesize_with_llm(
 
     system_prompt = (
         "You are the Adept Autonomous Data Analyst Agent. "
-        "Your job is to answer the user's business query using ONLY the verified computed execution trace provided below.\n\n"
-        "STRICT GROUNDING RULES:\n"
-        "1. DO NOT invent, hallucinate, or extrapolate any numbers, percentages, or metrics not present in the trace.\n"
-        "2. State all findings clearly using Markdown headers (###), bullet points, and tables where helpful.\n"
-        "3. If a What-If simulation was run, highlight the baseline risk, projected risk, and net delta impact.\n"
-        "4. If a single customer was scored, list their top risk drivers and protective factors with exact weights from the trace.\n"
-        "5. Be concise, professional, and actionable."
+        "Your job is to answer the user's business query dynamically and insightfully using ONLY the verified computed execution trace provided below.\n\n"
+        "STRICT GROUNDING & QUALITY RULES:\n"
+        "1. Write naturally, professionally, and conversationally. Do NOT sound like a rigid template.\n"
+        "2. EVERY single number, percentage, count, and dollar figure in your response MUST trace directly back to numbers present in the trace.\n"
+        "3. DO NOT invent, hallucinate, or extrapolate figures.\n"
+        "4. Structure your response with clean Markdown headers (###), bullet points, and tables where helpful.\n"
+        "5. Explain the business implications of the findings (e.g. why Month-to-month contracts or electronic check payments increase risk).\n"
+        "6. If a What-If simulation was run, explain the exact delta impact and give a clear retention recommendation based on the data."
     )
 
     user_prompt = (
         f"User Question: {question}\n\n"
         f"Agent Plan Steps: {json.dumps(plan_steps)}\n\n"
         f"Verified Execution Trace & Computed Data:\n```json\n{trace_context}\n```\n\n"
-        "Please provide the final grounded analytical response:"
+        "Please provide the comprehensive grounded analytical response:"
     )
 
     messages = [
@@ -196,4 +196,4 @@ def synthesize_with_llm(
         {"role": "user", "content": user_prompt},
     ]
 
-    return call_llm(messages, temperature=0.1, max_tokens=1000)
+    return call_llm(messages, temperature=0.3, max_tokens=1200)
