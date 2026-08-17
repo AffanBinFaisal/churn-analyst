@@ -343,8 +343,20 @@ export default function App() {
               <button className="suggestion-chip" onClick={() => sendMessage("What are the top drivers increasing churn risk?")}>
                 🎯 Top Churn Risk Drivers (Odds-Ratios)
               </button>
+              <button className="suggestion-chip" onClick={() => sendMessage("How does bundling tech support and security addons affect churn?")}>
+                🛡️ Service Bundling & Addon Stickiness
+              </button>
+              <button className="suggestion-chip" onClick={() => sendMessage("Which payment method has the highest churn rate?")}>
+                💳 Payment Method Friction Analysis
+              </button>
+              <button className="suggestion-chip" onClick={() => sendMessage("Show me the Customer Lifetime Value CLV tier distribution")}>
+                💎 CLV Tier Stratification
+              </button>
               <button className="suggestion-chip" onClick={() => sendMessage("What happens to customer 7590-VHVEG's risk if they switch to a Two-year contract with Tech Support?")}>
                 ⚡ What-If Simulation: 7590-VHVEG
+              </button>
+              <button className="suggestion-chip" onClick={() => sendMessage("Give me an executive competitive summary of churn risks and revenue exposure")}>
+                📋 Executive Briefing
               </button>
               <button className="suggestion-chip" onClick={() => sendMessage("Show me revenue trend for high-risk customers")}>
                 💰 Revenue at Churn Risk

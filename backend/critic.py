@@ -127,6 +127,7 @@ def verify_facts_against_trace(
 
     return {
         "passed": not hallucination_detected,
+        "verified": not hallucination_detected,
         "hallucination_detected": hallucination_detected,
         "total_claims": len(mentioned_nums),
         "verified_count": len(verified),

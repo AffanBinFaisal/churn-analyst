@@ -30,22 +30,32 @@ AVAILABLE TOOLS:
    - computes total MRR, ARR, churned MRR at risk, and contract revenue breakdown.
 6. get_customer_cohort_analysis:
    - computes tenure cohort retention curves (0-12m, 13-24m, 25-48m, 49-72m) and churn decay.
-7. get_segment_comparison:
-   - col_a (string): primary category e.g. "InternetService", "Contract", "SeniorCitizen", "PaymentMethod"
-   - col_b (string, optional): secondary category for sub-segmentation
-8. get_feature_correlation_matrix:
-   - computes linear correlations of numerical/binary features against churn.
-9. get_bivariate_cross_tab:
-   - row_col (string): row feature e.g. "Contract"
-   - col_col (string): column feature e.g. "InternetService"
-10. get_column_distribution:
+7. get_payment_method_risk_analysis:
+   - analyzes payment method churn rates, friction, and automatic vs electronic check exposure.
+8. get_senior_citizen_demographic_deepdive:
+   - demographic analysis comparing senior citizens vs non-seniors on spend, fiber, tech support, and churn.
+9. get_service_bundling_matrix:
+   - analyzes cross-product addon attach rates and how bundling drops churn risk from 42% down to 10%.
+10. get_clv_distribution_analysis:
+    - computes Customer Lifetime Value (CLV) stratification (Tier 1/2/3) and high-value churn risk.
+11. get_outlier_anomaly_detection:
+    - flags statistical anomalies (e.g. high spend 0-1m tenure, veteran customers on month-to-month contracts).
+12. get_competitive_risk_summary:
+    - executive briefing of top vulnerabilities, protective retention anchors, and revenue risk.
+13. get_segment_comparison:
+    - col_a (string): primary category e.g. "InternetService", "Contract", "SeniorCitizen", "PaymentMethod"
+    - col_b (string, optional): secondary category for sub-segmentation
+14. get_feature_correlation_matrix:
+    - computes linear correlations of numerical/binary features against churn.
+15. get_bivariate_cross_tab:
+    - row_col (string): row feature e.g. "Contract"
+    - col_col (string): column feature e.g. "InternetService"
+16. get_column_distribution:
     - column (string): e.g. "Contract", "InternetService", "PaymentMethod", "SeniorCitizen", "tenure", "MonthlyCharges", "PaperlessBilling", "gender"
-11. run_restricted_pandas:
+17. run_restricted_pandas:
     - code (string): safe pandas python expression to run against 'df', e.g. "df.groupby('Contract')['MonthlyCharges'].mean()"
-12. get_dataset_metadata:
-    - returns total records, overall churn rate, column schema, and summary statistics.
-13. system_greeting:
-    - for greetings ("hi", "hello", "who are you", "help")
+18. get_dataset_metadata / system_greeting:
+    - returns total records, overall churn rate, column schema, and summary statistics / greetings.
 """
 
 FREE_MODELS_POOL = [

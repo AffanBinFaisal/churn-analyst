@@ -17,11 +17,17 @@ from backend.critic import verify_facts_against_trace
 from backend.data_pipeline import get_dataset, get_dataset_metadata, ID_COL, TARGET_COL
 from backend.data_tools import (
     get_bivariate_cross_tab,
+    get_clv_distribution_analysis,
     get_column_distribution,
+    get_competitive_risk_summary,
     get_customer_cohort_analysis,
     get_feature_correlation_matrix,
+    get_outlier_anomaly_detection,
+    get_payment_method_risk_analysis,
     get_revenue_risk_trend,
     get_segment_comparison,
+    get_senior_citizen_demographic_deepdive,
+    get_service_bundling_matrix,
     run_restricted_pandas,
 )
 from backend.llm_client import is_llm_available, plan_with_llm, synthesize_with_llm
@@ -393,6 +399,56 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
                             "data": [d["churn_rate"] for d in dist_res["distribution"]],
                             "unit": "%",
                         }
+                elif tool_name == "get_payment_method_risk_analysis":
+                    pm_res = get_payment_method_risk_analysis()
+                    trace.append({"tool": "get_payment_method_risk_analysis", "result": pm_res, "success": True})
+                    if chart_data is None:
+                        chart_data = {
+                            "type": "bar",
+                            "title": "Churn Rate by Payment Method (%)",
+                            "labels": [m["PaymentMethod"] for m in pm_res["methods"]],
+                            "data": [m["churn_rate"] for m in pm_res["methods"]],
+                            "unit": "%",
+                        }
+                elif tool_name == "get_senior_citizen_demographic_deepdive":
+                    snr_res = get_senior_citizen_demographic_deepdive()
+                    trace.append({"tool": "get_senior_citizen_demographic_deepdive", "result": snr_res, "success": True})
+                    if chart_data is None:
+                        chart_data = {
+                            "type": "bar",
+                            "title": "Senior Citizen vs Non-Senior Churn Comparison (%)",
+                            "labels": [d["label"] for d in snr_res["demographics"]],
+                            "data": [d["churn_rate"] for d in snr_res["demographics"]],
+                            "unit": "%",
+                        }
+                elif tool_name == "get_service_bundling_matrix":
+                    bnd_res = get_service_bundling_matrix()
+                    trace.append({"tool": "get_service_bundling_matrix", "result": bnd_res, "success": True})
+                    if chart_data is None:
+                        chart_data = {
+                            "type": "bar",
+                            "title": "Churn Rate by Number of Active Protection Addons (%)",
+                            "labels": [f"{t['addon_count']} Addons" for t in bnd_res["addon_tiers"]],
+                            "data": [t["churn_rate"] for t in bnd_res["addon_tiers"]],
+                            "unit": "%",
+                        }
+                elif tool_name == "get_clv_distribution_analysis":
+                    clv_res = get_clv_distribution_analysis()
+                    trace.append({"tool": "get_clv_distribution_analysis", "result": clv_res, "success": True})
+                    if chart_data is None:
+                        chart_data = {
+                            "type": "bar",
+                            "title": "Churn Rate by Customer Lifetime Value (CLV) Tier (%)",
+                            "labels": [t["clv_tier"] for t in clv_res["clv_tiers"]],
+                            "data": [t["churn_rate"] for t in clv_res["clv_tiers"]],
+                            "unit": "%",
+                        }
+                elif tool_name == "get_outlier_anomaly_detection":
+                    anom_res = get_outlier_anomaly_detection()
+                    trace.append({"tool": "get_outlier_anomaly_detection", "result": anom_res, "success": True})
+                elif tool_name == "get_competitive_risk_summary":
+                    comp_res = get_competitive_risk_summary()
+                    trace.append({"tool": "get_competitive_risk_summary", "result": comp_res, "success": True})
                 elif tool_name == "run_restricted_pandas":
                     code = tool_args.get("code", "")
                     p_res = run_restricted_pandas(code)
@@ -513,6 +569,70 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
             }
         except Exception as e:
             trace.append({"tool": "get_revenue_risk_trend", "error": str(e), "success": False})
+    elif any(k in q_lower for k in ["payment", "payment method", "electronic check", "check"]):
+        try:
+            pm_res = get_payment_method_risk_analysis()
+            trace.append({"tool": "get_payment_method_risk_analysis", "result": pm_res, "success": True})
+            chart_data = {
+                "type": "bar",
+                "title": "Churn Rate by Payment Method (%)",
+                "labels": [m["PaymentMethod"] for m in pm_res["methods"]],
+                "data": [m["churn_rate"] for m in pm_res["methods"]],
+                "unit": "%",
+            }
+        except Exception as e:
+            trace.append({"tool": "get_payment_method_risk_analysis", "error": str(e), "success": False})
+    elif any(k in q_lower for k in ["senior", "senior citizen", "elderly", "age 65"]):
+        try:
+            snr_res = get_senior_citizen_demographic_deepdive()
+            trace.append({"tool": "get_senior_citizen_demographic_deepdive", "result": snr_res, "success": True})
+            chart_data = {
+                "type": "bar",
+                "title": "Senior Citizen vs Non-Senior Churn Comparison (%)",
+                "labels": [d["label"] for d in snr_res["demographics"]],
+                "data": [d["churn_rate"] for d in snr_res["demographics"]],
+                "unit": "%",
+            }
+        except Exception as e:
+            trace.append({"tool": "get_senior_citizen_demographic_deepdive", "error": str(e), "success": False})
+    elif any(k in q_lower for k in ["bundle", "bundling", "addon", "protection", "attach rate"]):
+        try:
+            bnd_res = get_service_bundling_matrix()
+            trace.append({"tool": "get_service_bundling_matrix", "result": bnd_res, "success": True})
+            chart_data = {
+                "type": "bar",
+                "title": "Churn Rate by Number of Active Protection Addons (%)",
+                "labels": [f"{t['addon_count']} Addons" for t in bnd_res["addon_tiers"]],
+                "data": [t["churn_rate"] for t in bnd_res["addon_tiers"]],
+                "unit": "%",
+            }
+        except Exception as e:
+            trace.append({"tool": "get_service_bundling_matrix", "error": str(e), "success": False})
+    elif any(k in q_lower for k in ["clv", "lifetime value", "tier", "stratification"]):
+        try:
+            clv_res = get_clv_distribution_analysis()
+            trace.append({"tool": "get_clv_distribution_analysis", "result": clv_res, "success": True})
+            chart_data = {
+                "type": "bar",
+                "title": "Churn Rate by Customer Lifetime Value (CLV) Tier (%)",
+                "labels": [t["clv_tier"] for t in clv_res["clv_tiers"]],
+                "data": [t["churn_rate"] for t in clv_res["clv_tiers"]],
+                "unit": "%",
+            }
+        except Exception as e:
+            trace.append({"tool": "get_clv_distribution_analysis", "error": str(e), "success": False})
+    elif any(k in q_lower for k in ["anomaly", "anomalies", "outlier", "outliers", "edge case"]):
+        try:
+            anom_res = get_outlier_anomaly_detection()
+            trace.append({"tool": "get_outlier_anomaly_detection", "result": anom_res, "success": True})
+        except Exception as e:
+            trace.append({"tool": "get_outlier_anomaly_detection", "error": str(e), "success": False})
+    elif any(k in q_lower for k in ["executive", "briefing", "summary report", "competitive"]):
+        try:
+            comp_res = get_competitive_risk_summary()
+            trace.append({"tool": "get_competitive_risk_summary", "result": comp_res, "success": True})
+        except Exception as e:
+            trace.append({"tool": "get_competitive_risk_summary", "error": str(e), "success": False})
     elif any(k in q_lower for k in ["most likely", "highest risk", "top churn", "who will churn", "top risk"]):
         try:
             top_customers = get_top_risk_customers(limit=10)
