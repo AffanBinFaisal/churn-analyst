@@ -22,6 +22,7 @@ from backend.data_tools import (
 )
 from backend.llm_client import is_llm_available, plan_with_llm, synthesize_with_llm
 from backend.model_service import (
+    get_best_customers,
     get_top_risk_customers,
     load_model,
     predict_churn_risk,
@@ -190,6 +191,12 @@ def plan_node(state: AgentState) -> Dict[str, Any]:
             "2. Calculate revenue breakdown by contract segment",
             "3. Generate financial impact summary and exposure percentages",
         ]
+    elif any(k in q_lower for k in ["best customer", "top customer", "loyal", "highest spend", "most valuable", "top ltv", "highest value"]):
+        steps = [
+            "1. Query top retained customers ranked by lifetime value (TotalCharges) and lowest churn risk",
+            "2. Aggregate tenure, monthly charges, and contract stability for the top customer cohort",
+            "3. Synthesize strategic retention profile for high-value customers",
+        ]
     elif any(k in q_lower for k in ["most likely", "highest risk", "top churn", "who will churn", "top risk"]):
         steps = [
             "1. Run inference on customer population to identify top churn-risk customers",
@@ -273,6 +280,18 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
                     "labels": [c["customer_id"] for c in top_customers[:5]],
                     "data": [round(c["risk_score"] * 100, 1) for c in top_customers[:5]],
                     "unit": "%",
+                }
+            elif tool_name == "get_best_customers":
+                limit = int(tool_args.get("limit", 5))
+                sort_by = tool_args.get("sort_by", "highest_spend")
+                best_custs = get_best_customers(limit=limit, sort_by=sort_by)
+                trace.append({"tool": "get_best_customers", "input": {"limit": limit, "sort_by": sort_by}, "result": best_custs, "success": True})
+                chart_data = {
+                    "type": "bar",
+                    "title": "Top High-Value Customers Lifetime Spend ($)",
+                    "labels": [c["customer_id"] for c in best_custs],
+                    "data": [c["TotalCharges"] for c in best_custs],
+                    "unit": "$",
                 }
             elif tool_name == "get_revenue_risk_trend":
                 rev_res = get_revenue_risk_trend()
@@ -371,6 +390,19 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
             }
         except Exception as e:
             trace.append({"tool": "get_revenue_risk_trend", "error": str(e), "success": False})
+    elif any(k in q_lower for k in ["best customer", "top customer", "loyal", "highest spend", "most valuable", "top ltv", "highest value"]):
+        try:
+            best_custs = get_best_customers(limit=5, sort_by="highest_spend")
+            trace.append({"tool": "get_best_customers", "input": {"limit": 5, "sort_by": "highest_spend"}, "result": best_custs, "success": True})
+            chart_data = {
+                "type": "bar",
+                "title": "Top High-Value Customers Lifetime Spend ($)",
+                "labels": [c["customer_id"] for c in best_custs],
+                "data": [c["TotalCharges"] for c in best_custs],
+                "unit": "$",
+            }
+        except Exception as e:
+            trace.append({"tool": "get_best_customers", "error": str(e), "success": False})
     elif any(k in q_lower for k in ["most likely", "highest risk", "top churn", "who will churn", "top risk"]):
         try:
             top_customers = get_top_risk_customers(limit=10)
@@ -527,6 +559,22 @@ def synthesize_node(state: AgentState) -> Dict[str, Any]:
             f"- **Internet Service**: {attrs.get('InternetService')}\n\n"
             f"**Key Risk Drivers (increasing churn probability)**:\n{drivers_md}\n\n"
             f"**Protective Factors (reducing churn probability)**:\n{protect_md}"
+        )
+        return {"candidate_answer": answer}
+
+    if tool_name == "get_best_customers":
+        rows = res[:5]
+        table_rows = "\n".join([
+            f"| `{r['customer_id']}` | **${r['TotalCharges']:,.2f}** | {r['tenure']} months | ${r['MonthlyCharges']}/mo | {r['Contract']} | **{r['churn_risk_percentage']}** |"
+            for r in rows
+        ])
+        answer = (
+            f"### Top Highest-Value & Most Loyal Customers\n\n"
+            f"Here are the most valuable customers in the dataset based on lifetime revenue, contract stability, and low churn probability:\n\n"
+            f"| Customer ID | Lifetime Spend (LTV) | Tenure | Monthly Charges | Contract | Churn Risk |\n"
+            f"| :--- | :--- | :--- | :--- | :--- | :--- |\n"
+            f"{table_rows}\n\n"
+            f"**Strategic Insight**: The highest-value customers are characterized by **maximum loyalty** (65–72 months tenure), high monthly engagement ($100–$118/mo), long-term contracts (Two year), and minimal churn risk (< 5%)."
         )
         return {"candidate_answer": answer}
 

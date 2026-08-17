@@ -21,15 +21,18 @@ AVAILABLE TOOLS:
    - overrides (dict, optional): hypothetical what-if parameter changes, e.g. {"Contract": "Two year", "TechSupport": "Yes"}
 2. get_top_risk_customers:
    - limit (integer, default: 10)
-3. get_revenue_risk_trend:
+3. get_best_customers:
+   - limit (integer, default: 5)
+   - sort_by (string, default: "highest_spend", options: "highest_spend", "lowest_risk", "longest_tenure")
+4. get_revenue_risk_trend:
    - computes total MRR, churned MRR at risk, and contract revenue breakdown.
-4. get_column_distribution:
+5. get_column_distribution:
    - column (string): e.g. "Contract", "InternetService", "PaymentMethod", "SeniorCitizen", "tenure", "MonthlyCharges", "PaperlessBilling", "gender"
-5. run_restricted_pandas:
+6. run_restricted_pandas:
    - code (string): safe pandas python expression to run against 'df', e.g. "df.groupby('Contract')['Churn'].mean()"
-6. get_dataset_metadata:
+7. get_dataset_metadata:
    - returns total records, overall churn rate, column schema, and summary statistics.
-7. system_greeting:
+8. system_greeting:
    - for greetings ("hi", "hello", "who are you")
 """
 
@@ -132,7 +135,7 @@ def plan_with_llm(question: str) -> Optional[Dict[str, Any]]:
         "```json\n"
         "{\n"
         '  "plan_steps": ["1. ...", "2. ..."],\n'
-        '  "tool": "predict_churn_risk|get_top_risk_customers|get_revenue_risk_trend|get_column_distribution|run_restricted_pandas|get_dataset_metadata|system_greeting",\n'
+        '  "tool": "predict_churn_risk|get_top_risk_customers|get_best_customers|get_revenue_risk_trend|get_column_distribution|run_restricted_pandas|get_dataset_metadata|system_greeting",\n'
         '  "args": { ... }\n'
         "}\n"
         "```"
@@ -148,15 +151,13 @@ def plan_with_llm(question: str) -> Optional[Dict[str, Any]]:
         return None
 
     try:
-        clean_json = raw_response
-        if "```json" in clean_json:
-            clean_json = clean_json.split("```json")[1].split("```")[0].strip()
-        elif "```" in clean_json:
-            clean_json = clean_json.split("```")[1].split("```")[0].strip()
-
-        parsed = json.loads(clean_json)
-        if "plan_steps" in parsed and "tool" in parsed:
-            return parsed
+        # Robustly extract JSON block with regex
+        match = re.search(r"\{[\s\S]*\}", raw_response)
+        if match:
+            clean_json = match.group(0).strip()
+            parsed = json.loads(clean_json)
+            if "plan_steps" in parsed and "tool" in parsed:
+                return parsed
     except Exception as exc:
         print(f"[LLM Planner Parse Warning]: {exc}")
 
@@ -174,21 +175,20 @@ def synthesize_with_llm(
 
     system_prompt = (
         "You are the Adept Autonomous Data Analyst Agent. "
-        "Your job is to answer the user's business query dynamically and insightfully using ONLY the verified computed execution trace provided below.\n\n"
-        "STRICT GROUNDING & QUALITY RULES:\n"
-        "1. Write naturally, professionally, and conversationally. Do NOT sound like a rigid template.\n"
-        "2. EVERY single number, percentage, count, and dollar figure in your response MUST trace directly back to numbers present in the trace.\n"
-        "3. DO NOT invent, hallucinate, or extrapolate figures.\n"
+        "Your job is to answer the user's business query directly, dynamically, and insightfully using the verified computed execution trace provided below.\n\n"
+        "CRITICAL INSTRUCTIONS:\n"
+        "1. Directly answer the user's specific question (e.g. if asked 'which is the best customer?', identify and explain the top customers from the trace by spend, loyalty, or lowest churn risk).\n"
+        "2. Write like an expert data strategist — clear, thoughtful, and analytical. Do NOT repeat robotic boilerplate or generic overviews when a specific question was asked.\n"
+        "3. STRICT GROUNDING: Every specific number, percentage, tenure, or dollar figure in your response MUST come from the computed trace.\n"
         "4. Structure your response with clean Markdown headers (###), bullet points, and tables where helpful.\n"
-        "5. Explain the business implications of the findings (e.g. why Month-to-month contracts or electronic check payments increase risk).\n"
-        "6. If a What-If simulation was run, explain the exact delta impact and give a clear retention recommendation based on the data."
+        "5. Provide actionable business context for why these patterns exist and what the business should do."
     )
 
     user_prompt = (
         f"User Question: {question}\n\n"
         f"Agent Plan Steps: {json.dumps(plan_steps)}\n\n"
         f"Verified Execution Trace & Computed Data:\n```json\n{trace_context}\n```\n\n"
-        "Please provide the comprehensive grounded analytical response:"
+        "Please provide the tailored analytical response addressing the user's question:"
     )
 
     messages = [
@@ -196,4 +196,4 @@ def synthesize_with_llm(
         {"role": "user", "content": user_prompt},
     ]
 
-    return call_llm(messages, temperature=0.3, max_tokens=1200)
+    return call_llm(messages, temperature=0.3, max_tokens=1400)

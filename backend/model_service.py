@@ -313,3 +313,35 @@ def get_top_risk_customers(limit: int = 10, contract: Optional[str] = None) -> L
             }
         )
     return results
+
+
+def get_best_customers(limit: int = 5, sort_by: str = "highest_spend") -> List[Dict[str, Any]]:
+    """Retrieve top highest-value / most loyal customers (lowest churn risk & highest lifetime spend)."""
+    model, df, _ = load_model()
+    target_df = df.copy()
+    feature_df = target_df.drop(columns=[ID_COL, TARGET_COL], errors="ignore")
+    probs = model.predict_proba(feature_df)[:, 1]
+    target_df["predicted_risk"] = probs
+
+    if sort_by == "lowest_risk":
+        sorted_df = target_df[target_df[TARGET_COL] == 0].sort_values(by=["predicted_risk", "TotalCharges"], ascending=[True, False]).head(limit)
+    elif sort_by == "longest_tenure":
+        sorted_df = target_df[target_df[TARGET_COL] == 0].sort_values(by=["tenure", "TotalCharges"], ascending=[False, False]).head(limit)
+    else:  # highest_spend
+        sorted_df = target_df[target_df[TARGET_COL] == 0].sort_values(by=["TotalCharges", "tenure"], ascending=[False, False]).head(limit)
+
+    results = []
+    for _, row in sorted_df.iterrows():
+        results.append({
+            "customer_id": row[ID_COL],
+            "TotalCharges": float(row["TotalCharges"]),
+            "tenure": int(row["tenure"]),
+            "MonthlyCharges": float(row["MonthlyCharges"]),
+            "Contract": row["Contract"],
+            "PaymentMethod": row["PaymentMethod"],
+            "churn_risk_percentage": f"{round(float(row['predicted_risk']) * 100, 1)}%",
+            "risk_score": round(float(row['predicted_risk']), 4),
+            "loyalty_status": "Highly Loyal (Retained)" if row[TARGET_COL] == 0 else "Churned",
+        })
+    return results
+
