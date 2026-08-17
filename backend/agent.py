@@ -20,6 +20,7 @@ from backend.data_tools import (
     get_revenue_risk_trend,
     run_restricted_pandas,
 )
+from backend.llm_client import synthesize_with_llm, is_llm_available
 from backend.model_service import (
     get_top_risk_customers,
     load_model,
@@ -366,6 +367,12 @@ def synthesize_node(state: AgentState) -> Dict[str, Any]:
         return {"candidate_answer": f"I encountered an issue executing this query: {err}. Please verify the customer ID or parameters."}
 
     tool_name = primary_step.get("tool", "")
+
+    # If an LLM API key is present, use LLM-powered dynamic synthesis grounded on trace
+    if is_llm_available():
+        llm_answer = synthesize_with_llm(q, trace, state.get("plan_steps", []))
+        if llm_answer:
+            return {"candidate_answer": llm_answer}
 
     # Format What-If Answer
     if "what-if" in tool_name or "what_if_simulation" in res:
