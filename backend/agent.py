@@ -1,7 +1,7 @@
 """Autonomous Data Analyst Agent using LangGraph & Deterministic Verification.
 
-Implements multi-step planning, tool-augmented pandas computation, self-checking,
-critic verification, and zero-hallucination fact grounding.
+Implements multi-step planning (LLM or deterministic), tool-augmented pandas computation,
+self-checking, critic verification, and zero-hallucination fact grounding.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from backend.data_tools import (
     get_revenue_risk_trend,
     run_restricted_pandas,
 )
-from backend.llm_client import synthesize_with_llm, is_llm_available
+from backend.llm_client import is_llm_available, plan_with_llm, synthesize_with_llm
 from backend.model_service import (
     get_top_risk_customers,
     load_model,
@@ -31,6 +31,7 @@ from backend.model_service import (
 class AgentState(TypedDict):
     question: str
     plan_steps: List[str]
+    llm_plan: Optional[Dict[str, Any]]
     current_step_idx: int
     execution_trace: List[Dict[str, Any]]
     retry_count: int
@@ -58,7 +59,6 @@ def _extract_what_if_overrides(text: str) -> Dict[str, Any]:
     overrides: Dict[str, Any] = {}
     lower = text.lower()
 
-    # Contract overrides
     if "two year" in lower or "2 year" in lower or "2-year" in lower or "two-year" in lower:
         overrides["Contract"] = "Two year"
     elif "one year" in lower or "1 year" in lower or "1-year" in lower or "one-year" in lower:
@@ -66,19 +66,16 @@ def _extract_what_if_overrides(text: str) -> Dict[str, Any]:
     elif "month-to-month" in lower or "month to month" in lower:
         overrides["Contract"] = "Month-to-month"
 
-    # TechSupport overrides
     if "add tech support" in lower or "with tech support" in lower or "enrolled in tech support" in lower or "tech support: yes" in lower:
         overrides["TechSupport"] = "Yes"
     elif "remove tech support" in lower or "no tech support" in lower:
         overrides["TechSupport"] = "No"
 
-    # OnlineSecurity overrides
     if "add online security" in lower or "with online security" in lower:
         overrides["OnlineSecurity"] = "Yes"
     elif "remove online security" in lower:
         overrides["OnlineSecurity"] = "No"
 
-    # PaymentMethod overrides
     if "credit card" in lower:
         overrides["PaymentMethod"] = "Credit card (automatic)"
     elif "bank transfer" in lower:
@@ -88,20 +85,17 @@ def _extract_what_if_overrides(text: str) -> Dict[str, Any]:
     elif "mailed check" in lower:
         overrides["PaymentMethod"] = "Mailed check"
 
-    # InternetService overrides
     if "fiber optic" in lower or "fiber" in lower:
         overrides["InternetService"] = "Fiber optic"
     elif "dsl" in lower:
         overrides["InternetService"] = "DSL"
 
-    # PaperlessBilling
     if "paperless" in lower:
         if "disable" in lower or "no paperless" in lower:
             overrides["PaperlessBilling"] = "No"
         else:
             overrides["PaperlessBilling"] = "Yes"
 
-    # Monthly charges overrides
     charges_match = re.search(r"\$(\d+(?:\.\d+)?)", text)
     if charges_match:
         try:
@@ -148,13 +142,37 @@ def plan_node(state: AgentState) -> Dict[str, Any]:
     """Node 1: Analyze user question intent and formulate multi-step execution plan."""
     q = state["question"].strip()
     q_lower = q.lower()
+
+    # Step 1.1: If LLM is available, attempt dynamic LLM planning
+    if is_llm_available():
+        llm_plan_obj = plan_with_llm(q)
+        if llm_plan_obj and "plan_steps" in llm_plan_obj and "tool" in llm_plan_obj:
+            return {
+                "plan_steps": llm_plan_obj["plan_steps"],
+                "llm_plan": llm_plan_obj,
+                "current_step_idx": 0,
+                "execution_trace": [],
+                "retry_count": 0,
+                "candidate_answer": "",
+                "final_answer": "",
+                "critic_report": {},
+                "verified": False,
+                "chart_data": None,
+            }
+
+    # Step 1.2: Deterministic Planner Fallback
     customer_id = _extract_customer_id(q)
     what_if = _extract_what_if_overrides(q)
     col = _resolve_target_column(q_lower)
 
     steps = []
 
-    if customer_id and (what_if or "what if" in q_lower or "project" in q_lower or "switch" in q_lower or "change" in q_lower):
+    if q_lower in ["hi", "hello", "hey", "greetings", "good morning", "good afternoon", "good evening", "help", "who are you", "what can you do", "hi there"]:
+        steps = [
+            "1. Initialize analyst workspace and load baseline dataset metrics",
+            "2. Present system capabilities and suggested analytical queries",
+        ]
+    elif customer_id and (what_if or "what if" in q_lower or "project" in q_lower or "switch" in q_lower or "change" in q_lower):
         steps = [
             f"1. Query baseline churn risk and factor attribution for customer {customer_id}",
             f"2. Apply what-if simulation parameters {what_if} and compute projected risk delta",
@@ -193,6 +211,7 @@ def plan_node(state: AgentState) -> Dict[str, Any]:
 
     return {
         "plan_steps": steps,
+        "llm_plan": None,
         "current_step_idx": 0,
         "execution_trace": [],
         "retry_count": 0,
@@ -209,13 +228,99 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
     q = state["question"]
     q_lower = q.lower()
     trace = list(state.get("execution_trace", []))
+    llm_plan = state.get("llm_plan")
+    chart_data = None
+
+    # Step 2.1: If LLM produced a tool plan, execute it
+    if llm_plan and "tool" in llm_plan:
+        tool_name = llm_plan["tool"]
+        tool_args = llm_plan.get("args", {})
+
+        try:
+            if tool_name == "predict_churn_risk":
+                cid = tool_args.get("customer_id") or _extract_customer_id(q)
+                overrides = tool_args.get("overrides") or _extract_what_if_overrides(q)
+                res = predict_churn_risk(customer_id=cid, overrides=overrides)
+                trace.append({
+                    "tool": "predict_churn_risk" if not overrides else "predict_churn_risk (what-if)",
+                    "input": {"customer_id": cid, "overrides": overrides},
+                    "result": res,
+                    "success": True,
+                })
+                if overrides and "what_if_simulation" in res:
+                    chart_data = {
+                        "type": "bar",
+                        "title": f"Risk Score Comparison for {cid}",
+                        "labels": ["Baseline Risk", "Projected Risk with Changes"],
+                        "data": [
+                            round(res["risk_score"] * 100, 1),
+                            round(res["what_if_simulation"]["projected_risk_score"] * 100, 1),
+                        ],
+                        "unit": "%",
+                    }
+            elif tool_name == "get_top_risk_customers":
+                limit = int(tool_args.get("limit", 10))
+                top_customers = get_top_risk_customers(limit=limit)
+                trace.append({
+                    "tool": "get_top_risk_customers",
+                    "input": {"limit": limit},
+                    "result": top_customers,
+                    "success": True,
+                })
+                chart_data = {
+                    "type": "bar",
+                    "title": "Top High-Risk Customers Churn Probability",
+                    "labels": [c["customer_id"] for c in top_customers[:5]],
+                    "data": [round(c["risk_score"] * 100, 1) for c in top_customers[:5]],
+                    "unit": "%",
+                }
+            elif tool_name == "get_revenue_risk_trend":
+                rev_res = get_revenue_risk_trend()
+                trace.append({"tool": "get_revenue_risk_trend", "result": rev_res, "success": True})
+                chart_data = {
+                    "type": "pie",
+                    "title": "Monthly Revenue at Risk Breakdown",
+                    "labels": [c["Contract"] for c in rev_res["contract_breakdown"]],
+                    "data": [c["churned_monthly_revenue"] for c in rev_res["contract_breakdown"]],
+                    "unit": "$",
+                }
+            elif tool_name == "get_column_distribution":
+                col = tool_args.get("column") or _resolve_target_column(q_lower) or "Contract"
+                dist_res = get_column_distribution(col)
+                trace.append({"tool": "get_column_distribution", "input": {"column": col}, "result": dist_res, "success": True})
+                if dist_res.get("type") == "categorical":
+                    chart_data = {
+                        "type": "bar",
+                        "title": f"Churn Rate by {col}",
+                        "labels": [d[col] for d in dist_res["distribution"]],
+                        "data": [d["churn_rate"] for d in dist_res["distribution"]],
+                        "unit": "%",
+                    }
+            elif tool_name == "run_restricted_pandas":
+                code = tool_args.get("code", "")
+                p_res = run_restricted_pandas(code)
+                trace.append({"tool": "run_restricted_pandas", "input": {"code": code}, "result": p_res.get("result"), "success": p_res.get("success", False)})
+            elif tool_name in ["get_dataset_metadata", "system_greeting"]:
+                meta = get_dataset_metadata()
+                trace.append({"tool": tool_name, "result": meta, "success": True})
+            else:
+                meta = get_dataset_metadata()
+                trace.append({"tool": "get_dataset_metadata", "result": meta, "success": True})
+
+            return {"execution_trace": trace, "chart_data": chart_data}
+        except Exception as e:
+            trace.append({"tool": tool_name, "error": str(e), "success": False})
+            return {"execution_trace": trace, "chart_data": chart_data}
+
+    # Step 2.2: Deterministic Tool Router Fallback
     customer_id = _extract_customer_id(q)
     what_if = _extract_what_if_overrides(q)
     col = _resolve_target_column(q_lower)
-    chart_data = None
 
-    # Case A: What-If simulation
-    if customer_id and (what_if or "what if" in q_lower or "project" in q_lower or "switch" in q_lower or "change" in q_lower):
+    if q_lower in ["hi", "hello", "hey", "greetings", "good morning", "good afternoon", "good evening", "help", "who are you", "what can you do", "hi there"]:
+        meta = get_dataset_metadata()
+        trace.append({"tool": "system_greeting", "result": meta, "success": True})
+    elif customer_id and (what_if or "what if" in q_lower or "project" in q_lower or "switch" in q_lower or "change" in q_lower):
         if not what_if:
             what_if = {"Contract": "Two year", "TechSupport": "Yes"}
         try:
@@ -238,8 +343,6 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
             }
         except Exception as e:
             trace.append({"tool": "predict_churn_risk", "error": str(e), "success": False})
-
-    # Case B: Single customer risk assessment
     elif customer_id:
         try:
             pred_res = predict_churn_risk(customer_id=customer_id)
@@ -251,8 +354,6 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
             })
         except Exception as e:
             trace.append({"tool": "predict_churn_risk", "error": str(e), "success": False})
-
-    # Case C: Revenue / Financial exposure
     elif any(k in q_lower for k in ["revenue", "financial", "mrr", "money", "dollar", "loss", "revenue trend"]):
         try:
             rev_res = get_revenue_risk_trend()
@@ -270,8 +371,6 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
             }
         except Exception as e:
             trace.append({"tool": "get_revenue_risk_trend", "error": str(e), "success": False})
-
-    # Case D: Top churn risk customers
     elif any(k in q_lower for k in ["most likely", "highest risk", "top churn", "who will churn", "top risk"]):
         try:
             top_customers = get_top_risk_customers(limit=10)
@@ -290,8 +389,6 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
             }
         except Exception as e:
             trace.append({"tool": "get_top_risk_customers", "error": str(e), "success": False})
-
-    # Case E: Feature distribution / correlation
     elif col:
         try:
             dist_res = get_column_distribution(col)
@@ -311,8 +408,6 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
                 }
         except Exception as e:
             trace.append({"tool": "get_column_distribution", "error": str(e), "success": False})
-
-    # Default / General Query: Metadata
     else:
         try:
             meta = get_dataset_metadata()
@@ -368,13 +463,29 @@ def synthesize_node(state: AgentState) -> Dict[str, Any]:
 
     tool_name = primary_step.get("tool", "")
 
-    # If an LLM API key is present, use LLM-powered dynamic synthesis grounded on trace
+    # Step 4.1: If LLM is available, use dynamic LLM synthesis
     if is_llm_available():
         llm_answer = synthesize_with_llm(q, trace, state.get("plan_steps", []))
         if llm_answer:
             return {"candidate_answer": llm_answer}
 
-    # Format What-If Answer
+    # Step 4.2: Deterministic Fallback Formatter
+    if tool_name == "system_greeting" or q.lower().strip() in ["hi", "hello", "hey", "greetings", "good morning", "good afternoon", "good evening", "help", "who are you", "what can you do", "hi there"]:
+        tot = res.get("total_records", 7043)
+        rate = round(res.get("churn_rate", 0.2654) * 100, 1)
+        answer = (
+            f"### Hello! I am your Autonomous Data Analyst.\n\n"
+            f"I am connected to the **Customer Churn Dataset** (**{tot:,}** total customers with an overall churn rate of **{rate}%**) and powered by a calibrated risk prediction model.\n\n"
+            f"**Here are key things you can ask me:**\n"
+            f"1. **What-If Simulation**: *\"What happens to customer 7590-VHVEG's risk if they switch to a Two-year contract with Tech Support?\"*\n"
+            f"2. **Individual Customer Scoring**: *\"Assess churn risk for customer 5575-GNVDE\"*\n"
+            f"3. **Top Risk Cohorts**: *\"Which customers are most likely to churn?\"*\n"
+            f"4. **Financial Exposure**: *\"Show me revenue trend for high-risk customers\"*\n"
+            f"5. **Feature Distributions**: *\"Does churn risk correlate with Contract type or Payment Method?\"*\n\n"
+            f"How would you like to begin your analysis?"
+        )
+        return {"candidate_answer": answer}
+
     if "what-if" in tool_name or "what_if_simulation" in res:
         cust_id = res.get("customer_id")
         base_pct = res.get("risk_percentage")
@@ -395,7 +506,6 @@ def synthesize_node(state: AgentState) -> Dict[str, Any]:
         )
         return {"candidate_answer": answer}
 
-    # Format Single Customer Answer
     if tool_name == "predict_churn_risk":
         cust_id = res.get("customer_id")
         risk_pct = res.get("risk_percentage")
@@ -420,7 +530,6 @@ def synthesize_node(state: AgentState) -> Dict[str, Any]:
         )
         return {"candidate_answer": answer}
 
-    # Format Top Risk Customers
     if tool_name == "get_top_risk_customers":
         rows = res[:5]
         table_rows = "\n".join([
@@ -439,7 +548,6 @@ def synthesize_node(state: AgentState) -> Dict[str, Any]:
         )
         return {"candidate_answer": answer}
 
-    # Format Revenue Risk Trend
     if tool_name == "get_revenue_risk_trend":
         tot_rev = res.get("total_monthly_revenue")
         risk_rev = res.get("at_risk_monthly_revenue")
@@ -460,7 +568,6 @@ def synthesize_node(state: AgentState) -> Dict[str, Any]:
         )
         return {"candidate_answer": answer}
 
-    # Format Column Distribution
     if tool_name == "get_column_distribution":
         col = res.get("column")
         if res.get("type") == "categorical":
@@ -489,7 +596,6 @@ def synthesize_node(state: AgentState) -> Dict[str, Any]:
             )
         return {"candidate_answer": answer}
 
-    # General metadata answer
     meta = res
     churn_rate_pct = f"{round(meta.get('churn_rate', 0) * 100, 1)}%"
     total_cust = meta.get("total_records")
@@ -563,6 +669,7 @@ def run_agent_query(question: str) -> Dict[str, Any]:
     initial_state: AgentState = {
         "question": question,
         "plan_steps": [],
+        "llm_plan": None,
         "current_step_idx": 0,
         "execution_trace": [],
         "retry_count": 0,
