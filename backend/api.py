@@ -5,10 +5,14 @@ dataset exploration, and the LangGraph multi-step agent.
 """
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, List, Optional
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+
+load_dotenv()
 
 from backend.agent import run_agent_query
 from backend.data_pipeline import get_dataset, get_dataset_metadata
