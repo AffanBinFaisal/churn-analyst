@@ -1,14 +1,14 @@
 """FastAPI Application Server for Autonomous Churn Analyst.
 
 Exposes REST endpoints for model inference, what-if simulations,
-dataset exploration, and the LangGraph multi-step agent.
+cohort analytics, dataset exploration, and the LangGraph multi-step agent.
 """
 from __future__ import annotations
 
 import os
 from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -17,11 +17,17 @@ load_dotenv()
 from backend.agent import run_agent_query
 from backend.data_pipeline import get_dataset, get_dataset_metadata
 from backend.data_tools import (
+    get_bivariate_cross_tab,
     get_column_distribution,
+    get_customer_cohort_analysis,
+    get_feature_correlation_matrix,
     get_revenue_risk_trend,
+    get_segment_comparison,
     run_restricted_pandas,
 )
 from backend.model_service import (
+    get_best_customers,
+    get_global_feature_importance,
     get_top_risk_customers,
     load_model,
     predict_churn_risk,
@@ -92,6 +98,36 @@ def model_metrics() -> Dict[str, Any]:
 @app.get("/api/customers/top-risk")
 def top_risk_customers(limit: int = 10, contract: Optional[str] = None) -> List[Dict[str, Any]]:
     return get_top_risk_customers(limit=limit, contract=contract)
+
+
+@app.get("/api/customers/best")
+def best_customers(limit: int = 5, sort_by: str = "highest_spend") -> List[Dict[str, Any]]:
+    return get_best_customers(limit=limit, sort_by=sort_by)
+
+
+@app.get("/api/analysis/cohorts")
+def cohort_analysis() -> Dict[str, Any]:
+    return get_customer_cohort_analysis()
+
+
+@app.get("/api/analysis/importance")
+def global_feature_importance(top_k: int = 10) -> Dict[str, Any]:
+    return get_global_feature_importance(top_k=top_k)
+
+
+@app.get("/api/analysis/correlations")
+def feature_correlations() -> Dict[str, Any]:
+    return get_feature_correlation_matrix()
+
+
+@app.get("/api/analysis/revenue-risk")
+def revenue_risk_analysis() -> Dict[str, Any]:
+    return get_revenue_risk_trend()
+
+
+@app.get("/api/analysis/segment-comparison")
+def segment_comparison(col_a: str = "Contract", col_b: Optional[str] = None) -> Dict[str, Any]:
+    return get_segment_comparison(col_a, col_b)
 
 
 @app.post("/api/predict/customer")

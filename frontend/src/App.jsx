@@ -334,20 +334,23 @@ export default function App() {
 
             {/* Quick Prompt Chips */}
             <div className="suggestions-bar">
-              <button className="suggestion-chip" onClick={() => sendMessage("Which customers are most likely to churn?")}>
-                🔍 Top High-Risk Customers
+              <button className="suggestion-chip" onClick={() => sendMessage("Which is the best customer?")}>
+                🌟 Best / Highest-LTV Customer
+              </button>
+              <button className="suggestion-chip" onClick={() => sendMessage("Show customer tenure cohort analysis and retention curves")}>
+                📊 Tenure Cohort Retention Curves
+              </button>
+              <button className="suggestion-chip" onClick={() => sendMessage("What are the top drivers increasing churn risk?")}>
+                🎯 Top Churn Risk Drivers (Odds-Ratios)
+              </button>
+              <button className="suggestion-chip" onClick={() => sendMessage("What happens to customer 7590-VHVEG's risk if they switch to a Two-year contract with Tech Support?")}>
+                ⚡ What-If Simulation: 7590-VHVEG
               </button>
               <button className="suggestion-chip" onClick={() => sendMessage("Show me revenue trend for high-risk customers")}>
                 💰 Revenue at Churn Risk
               </button>
-              <button className="suggestion-chip" onClick={() => sendMessage("Does churn risk correlate with Contract type?")}>
-                📈 Churn by Contract Type
-              </button>
-              <button className="suggestion-chip" onClick={() => sendMessage("What happens to customer 7590-VHVEG's risk if they switch to a Two-year contract with Tech Support?")}>
-                ⚡ What-If: 7590-VHVEG Upgrade
-              </button>
-              <button className="suggestion-chip" onClick={() => sendMessage("Assess churn risk for customer 5575-GNVDE")}>
-                👤 Check Customer 5575-GNVDE
+              <button className="suggestion-chip" onClick={() => sendMessage("Which customers are most likely to churn?")}>
+                🔍 Top High-Risk Customers
               </button>
             </div>
 

@@ -24,16 +24,28 @@ AVAILABLE TOOLS:
 3. get_best_customers:
    - limit (integer, default: 5)
    - sort_by (string, default: "highest_spend", options: "highest_spend", "lowest_risk", "longest_tenure")
-4. get_revenue_risk_trend:
-   - computes total MRR, churned MRR at risk, and contract revenue breakdown.
-5. get_column_distribution:
-   - column (string): e.g. "Contract", "InternetService", "PaymentMethod", "SeniorCitizen", "tenure", "MonthlyCharges", "PaperlessBilling", "gender"
-6. run_restricted_pandas:
-   - code (string): safe pandas python expression to run against 'df', e.g. "df.groupby('Contract')['Churn'].mean()"
-7. get_dataset_metadata:
-   - returns total records, overall churn rate, column schema, and summary statistics.
-8. system_greeting:
-   - for greetings ("hi", "hello", "who are you")
+4. get_global_feature_importance:
+   - top_k (integer, default: 10): returns top positive and negative churn drivers & odds-ratios.
+5. get_revenue_risk_trend:
+   - computes total MRR, ARR, churned MRR at risk, and contract revenue breakdown.
+6. get_customer_cohort_analysis:
+   - computes tenure cohort retention curves (0-12m, 13-24m, 25-48m, 49-72m) and churn decay.
+7. get_segment_comparison:
+   - col_a (string): primary category e.g. "InternetService", "Contract", "SeniorCitizen", "PaymentMethod"
+   - col_b (string, optional): secondary category for sub-segmentation
+8. get_feature_correlation_matrix:
+   - computes linear correlations of numerical/binary features against churn.
+9. get_bivariate_cross_tab:
+   - row_col (string): row feature e.g. "Contract"
+   - col_col (string): column feature e.g. "InternetService"
+10. get_column_distribution:
+    - column (string): e.g. "Contract", "InternetService", "PaymentMethod", "SeniorCitizen", "tenure", "MonthlyCharges", "PaperlessBilling", "gender"
+11. run_restricted_pandas:
+    - code (string): safe pandas python expression to run against 'df', e.g. "df.groupby('Contract')['MonthlyCharges'].mean()"
+12. get_dataset_metadata:
+    - returns total records, overall churn rate, column schema, and summary statistics.
+13. system_greeting:
+    - for greetings ("hi", "hello", "who are you", "help")
 """
 
 FREE_MODELS_POOL = [
@@ -135,7 +147,7 @@ def plan_with_llm(question: str) -> Optional[Dict[str, Any]]:
         "```json\n"
         "{\n"
         '  "plan_steps": ["1. ...", "2. ..."],\n'
-        '  "tool": "predict_churn_risk|get_top_risk_customers|get_best_customers|get_revenue_risk_trend|get_column_distribution|run_restricted_pandas|get_dataset_metadata|system_greeting",\n'
+        '  "tool": "predict_churn_risk|get_top_risk_customers|get_best_customers|get_global_feature_importance|get_revenue_risk_trend|get_customer_cohort_analysis|get_segment_comparison|get_feature_correlation_matrix|get_bivariate_cross_tab|get_column_distribution|run_restricted_pandas|get_dataset_metadata|system_greeting",\n'
         '  "args": { ... }\n'
         "}\n"
         "```"
@@ -151,7 +163,6 @@ def plan_with_llm(question: str) -> Optional[Dict[str, Any]]:
         return None
 
     try:
-        # Robustly extract JSON block with regex
         match = re.search(r"\{[\s\S]*\}", raw_response)
         if match:
             clean_json = match.group(0).strip()
@@ -177,11 +188,11 @@ def synthesize_with_llm(
         "You are the Adept Autonomous Data Analyst Agent. "
         "Your job is to answer the user's business query directly, dynamically, and insightfully using the verified computed execution trace provided below.\n\n"
         "CRITICAL INSTRUCTIONS:\n"
-        "1. Directly answer the user's specific question (e.g. if asked 'which is the best customer?', identify and explain the top customers from the trace by spend, loyalty, or lowest churn risk).\n"
-        "2. Write like an expert data strategist — clear, thoughtful, and analytical. Do NOT repeat robotic boilerplate or generic overviews when a specific question was asked.\n"
-        "3. STRICT GROUNDING: Every specific number, percentage, tenure, or dollar figure in your response MUST come from the computed trace.\n"
+        "1. Directly and specifically answer the user's question with full analytical depth.\n"
+        "2. Write like a senior data scientist / strategist — clear, thoughtful, and analytical. Never repeat robotic boilerplate.\n"
+        "3. STRICT GROUNDING: Every specific number, percentage, count, tenure, or dollar figure in your response MUST match the trace.\n"
         "4. Structure your response with clean Markdown headers (###), bullet points, and tables where helpful.\n"
-        "5. Provide actionable business context for why these patterns exist and what the business should do."
+        "5. Provide actionable business context for why these patterns exist and what the retention recommendation should be."
     )
 
     user_prompt = (
