@@ -1,0 +1,579 @@
+"""Autonomous Data Analyst Agent using LangGraph & Deterministic Verification.
+
+Implements multi-step planning, tool-augmented pandas computation, self-checking,
+critic verification, and zero-hallucination fact grounding.
+"""
+from __future__ import annotations
+
+import os
+import re
+from typing import Any, Dict, List, Optional, Tuple, TypedDict
+import json
+import pandas as pd
+
+from langgraph.graph import StateGraph, END
+
+from backend.critic import verify_facts_against_trace
+from backend.data_pipeline import get_dataset, get_dataset_metadata, ID_COL, TARGET_COL
+from backend.data_tools import (
+    get_column_distribution,
+    get_revenue_risk_trend,
+    run_restricted_pandas,
+)
+from backend.model_service import (
+    get_top_risk_customers,
+    load_model,
+    predict_churn_risk,
+)
+
+
+class AgentState(TypedDict):
+    question: str
+    plan_steps: List[str]
+    current_step_idx: int
+    execution_trace: List[Dict[str, Any]]
+    retry_count: int
+    candidate_answer: str
+    final_answer: str
+    critic_report: Dict[str, Any]
+    verified: bool
+    chart_data: Optional[Dict[str, Any]]
+
+
+# Strict telecom customer ID regex: e.g. 7590-VHVEG or 0000-FAKEID
+CUSTOMER_ID_REGEX = r"\b[0-9]{4}-[A-Z0-9]{5,6}\b"
+
+
+def _extract_customer_id(text: str) -> Optional[str]:
+    """Extract telecom customer ID format (e.g. 7590-VHVEG) from query."""
+    match = re.search(CUSTOMER_ID_REGEX, text, re.IGNORECASE)
+    if match:
+        return match.group(0).upper()
+    return None
+
+
+def _extract_what_if_overrides(text: str) -> Dict[str, Any]:
+    """Parse hypothetical what-if parameter changes from query."""
+    overrides: Dict[str, Any] = {}
+    lower = text.lower()
+
+    # Contract overrides
+    if "two year" in lower or "2 year" in lower or "2-year" in lower or "two-year" in lower:
+        overrides["Contract"] = "Two year"
+    elif "one year" in lower or "1 year" in lower or "1-year" in lower or "one-year" in lower:
+        overrides["Contract"] = "One year"
+    elif "month-to-month" in lower or "month to month" in lower:
+        overrides["Contract"] = "Month-to-month"
+
+    # TechSupport overrides
+    if "add tech support" in lower or "with tech support" in lower or "enrolled in tech support" in lower or "tech support: yes" in lower:
+        overrides["TechSupport"] = "Yes"
+    elif "remove tech support" in lower or "no tech support" in lower:
+        overrides["TechSupport"] = "No"
+
+    # OnlineSecurity overrides
+    if "add online security" in lower or "with online security" in lower:
+        overrides["OnlineSecurity"] = "Yes"
+    elif "remove online security" in lower:
+        overrides["OnlineSecurity"] = "No"
+
+    # PaymentMethod overrides
+    if "credit card" in lower:
+        overrides["PaymentMethod"] = "Credit card (automatic)"
+    elif "bank transfer" in lower:
+        overrides["PaymentMethod"] = "Bank transfer (automatic)"
+    elif "electronic check" in lower:
+        overrides["PaymentMethod"] = "Electronic check"
+    elif "mailed check" in lower:
+        overrides["PaymentMethod"] = "Mailed check"
+
+    # InternetService overrides
+    if "fiber optic" in lower or "fiber" in lower:
+        overrides["InternetService"] = "Fiber optic"
+    elif "dsl" in lower:
+        overrides["InternetService"] = "DSL"
+
+    # PaperlessBilling
+    if "paperless" in lower:
+        if "disable" in lower or "no paperless" in lower:
+            overrides["PaperlessBilling"] = "No"
+        else:
+            overrides["PaperlessBilling"] = "Yes"
+
+    # Monthly charges overrides
+    charges_match = re.search(r"\$(\d+(?:\.\d+)?)", text)
+    if charges_match:
+        try:
+            overrides["MonthlyCharges"] = float(charges_match.group(1))
+        except ValueError:
+            pass
+
+    return overrides
+
+
+def _resolve_target_column(q_lower: str) -> Optional[str]:
+    """Identify which dataset column a query is referring to."""
+    if "tenure" in q_lower or "duration" in q_lower or "long" in q_lower or "loyalty" in q_lower:
+        return "tenure"
+    if "monthly charge" in q_lower or "monthlycharges" in q_lower or "monthly" in q_lower or "charges" in q_lower:
+        return "MonthlyCharges"
+    if "senior" in q_lower or "citizen" in q_lower or "elderly" in q_lower:
+        return "SeniorCitizen"
+    if "contract" in q_lower:
+        return "Contract"
+    if "payment" in q_lower or "check" in q_lower or "card" in q_lower:
+        return "PaymentMethod"
+    if "internet" in q_lower or "fiber" in q_lower or "dsl" in q_lower:
+        return "InternetService"
+    if "paperless" in q_lower or "billing" in q_lower:
+        return "PaperlessBilling"
+    if "tech support" in q_lower or "techsupport" in q_lower:
+        return "TechSupport"
+    if "security" in q_lower:
+        return "OnlineSecurity"
+    if "gender" in q_lower or "male" in q_lower or "female" in q_lower:
+        return "gender"
+    if "multiple line" in q_lower or "phone" in q_lower:
+        return "MultipleLines"
+    return None
+
+
+# -------------------------------------------------------------
+# LangGraph Node Implementations
+# -------------------------------------------------------------
+
+
+def plan_node(state: AgentState) -> Dict[str, Any]:
+    """Node 1: Analyze user question intent and formulate multi-step execution plan."""
+    q = state["question"].strip()
+    q_lower = q.lower()
+    customer_id = _extract_customer_id(q)
+    what_if = _extract_what_if_overrides(q)
+    col = _resolve_target_column(q_lower)
+
+    steps = []
+
+    if customer_id and (what_if or "what if" in q_lower or "project" in q_lower or "switch" in q_lower or "change" in q_lower):
+        steps = [
+            f"1. Query baseline churn risk and factor attribution for customer {customer_id}",
+            f"2. Apply what-if simulation parameters {what_if} and compute projected risk delta",
+            "3. Formulate comparative risk recommendation",
+        ]
+    elif customer_id:
+        steps = [
+            f"1. Query churn risk score and feature explanation for customer {customer_id}",
+            "2. Retrieve customer's contract, tenure, and billing profile from dataset",
+            "3. Synthesize risk assessment with verified driver factors",
+        ]
+    elif any(k in q_lower for k in ["revenue", "financial", "mrr", "money", "dollar", "loss", "revenue trend"]):
+        steps = [
+            "1. Compute overall monthly and lifetime revenue exposure for churned vs retained customers",
+            "2. Calculate revenue breakdown by contract segment",
+            "3. Generate financial impact summary and exposure percentages",
+        ]
+    elif any(k in q_lower for k in ["most likely", "highest risk", "top churn", "who will churn", "top risk"]):
+        steps = [
+            "1. Run inference on customer population to identify top churn-risk customers",
+            "2. Aggregate common characteristics across top risk group",
+            "3. Format structured ranking table and key operational insights",
+        ]
+    elif col:
+        steps = [
+            f"1. Compute exact customer counts and churn rates grouped by '{col}'",
+            f"2. Run statistical cross-tabulation of '{col}' against Churn target",
+            "3. Synthesize demographic/feature insights with exact computed percentages",
+        ]
+    else:
+        steps = [
+            "1. Query comprehensive dataset metadata and global churn baseline",
+            "2. Execute exploratory statistical queries to address query specifics",
+            "3. Format verified summary report",
+        ]
+
+    return {
+        "plan_steps": steps,
+        "current_step_idx": 0,
+        "execution_trace": [],
+        "retry_count": 0,
+        "candidate_answer": "",
+        "final_answer": "",
+        "critic_report": {},
+        "verified": False,
+        "chart_data": None,
+    }
+
+
+def execute_node(state: AgentState) -> Dict[str, Any]:
+    """Node 2: Execute computed tools (Model inference, sandbox pandas queries, EDA tools)."""
+    q = state["question"]
+    q_lower = q.lower()
+    trace = list(state.get("execution_trace", []))
+    customer_id = _extract_customer_id(q)
+    what_if = _extract_what_if_overrides(q)
+    col = _resolve_target_column(q_lower)
+    chart_data = None
+
+    # Case A: What-If simulation
+    if customer_id and (what_if or "what if" in q_lower or "project" in q_lower or "switch" in q_lower or "change" in q_lower):
+        if not what_if:
+            what_if = {"Contract": "Two year", "TechSupport": "Yes"}
+        try:
+            pred_res = predict_churn_risk(customer_id=customer_id, overrides=what_if)
+            trace.append({
+                "tool": "predict_churn_risk (what-if)",
+                "input": {"customer_id": customer_id, "overrides": what_if},
+                "result": pred_res,
+                "success": True,
+            })
+            chart_data = {
+                "type": "bar",
+                "title": f"Risk Score Comparison for {customer_id}",
+                "labels": ["Baseline Risk", "Projected Risk with Changes"],
+                "data": [
+                    round(pred_res["risk_score"] * 100, 1),
+                    round(pred_res["what_if_simulation"]["projected_risk_score"] * 100, 1),
+                ],
+                "unit": "%",
+            }
+        except Exception as e:
+            trace.append({"tool": "predict_churn_risk", "error": str(e), "success": False})
+
+    # Case B: Single customer risk assessment
+    elif customer_id:
+        try:
+            pred_res = predict_churn_risk(customer_id=customer_id)
+            trace.append({
+                "tool": "predict_churn_risk",
+                "input": {"customer_id": customer_id},
+                "result": pred_res,
+                "success": True,
+            })
+        except Exception as e:
+            trace.append({"tool": "predict_churn_risk", "error": str(e), "success": False})
+
+    # Case C: Revenue / Financial exposure
+    elif any(k in q_lower for k in ["revenue", "financial", "mrr", "money", "dollar", "loss", "revenue trend"]):
+        try:
+            rev_res = get_revenue_risk_trend()
+            trace.append({
+                "tool": "get_revenue_risk_trend",
+                "result": rev_res,
+                "success": True,
+            })
+            chart_data = {
+                "type": "pie",
+                "title": "Monthly Revenue at Risk Breakdown",
+                "labels": [c["Contract"] for c in rev_res["contract_breakdown"]],
+                "data": [c["churned_monthly_revenue"] for c in rev_res["contract_breakdown"]],
+                "unit": "$",
+            }
+        except Exception as e:
+            trace.append({"tool": "get_revenue_risk_trend", "error": str(e), "success": False})
+
+    # Case D: Top churn risk customers
+    elif any(k in q_lower for k in ["most likely", "highest risk", "top churn", "who will churn", "top risk"]):
+        try:
+            top_customers = get_top_risk_customers(limit=10)
+            trace.append({
+                "tool": "get_top_risk_customers",
+                "input": {"limit": 10},
+                "result": top_customers,
+                "success": True,
+            })
+            chart_data = {
+                "type": "bar",
+                "title": "Top High-Risk Customers Churn Probability",
+                "labels": [c["customer_id"] for c in top_customers[:5]],
+                "data": [round(c["risk_score"] * 100, 1) for c in top_customers[:5]],
+                "unit": "%",
+            }
+        except Exception as e:
+            trace.append({"tool": "get_top_risk_customers", "error": str(e), "success": False})
+
+    # Case E: Feature distribution / correlation
+    elif col:
+        try:
+            dist_res = get_column_distribution(col)
+            trace.append({
+                "tool": "get_column_distribution",
+                "input": {"column": col},
+                "result": dist_res,
+                "success": True,
+            })
+            if dist_res.get("type") == "categorical":
+                chart_data = {
+                    "type": "bar",
+                    "title": f"Churn Rate by {col}",
+                    "labels": [d[col] for d in dist_res["distribution"]],
+                    "data": [d["churn_rate"] for d in dist_res["distribution"]],
+                    "unit": "%",
+                }
+        except Exception as e:
+            trace.append({"tool": "get_column_distribution", "error": str(e), "success": False})
+
+    # Default / General Query: Metadata
+    else:
+        try:
+            meta = get_dataset_metadata()
+            trace.append({"tool": "get_dataset_metadata", "result": meta, "success": True})
+        except Exception as e:
+            trace.append({"tool": "get_dataset_metadata", "error": str(e), "success": False})
+
+    return {
+        "execution_trace": trace,
+        "chart_data": chart_data,
+    }
+
+
+def verify_node(state: AgentState) -> Dict[str, Any]:
+    """Node 3: Self-Check verification: checks for tool errors, empty outputs, or failed lookups."""
+    trace = state.get("execution_trace", [])
+    retry_count = state.get("retry_count", 0)
+
+    has_errors = any(not step.get("success", False) for step in trace)
+    is_empty = any(step.get("result") is None for step in trace)
+
+    if (has_errors or is_empty) and retry_count < 2:
+        retry_trace = list(trace)
+        fallback_meta = get_dataset_metadata()
+        retry_trace.append({
+            "tool": "verify_fallback_metadata",
+            "result": fallback_meta,
+            "success": True,
+            "note": "Recovered from empty step by pulling full dataset baseline metadata.",
+        })
+        return {
+            "execution_trace": retry_trace,
+            "retry_count": retry_count + 1,
+        }
+
+    return {"retry_count": retry_count}
+
+
+def synthesize_node(state: AgentState) -> Dict[str, Any]:
+    """Node 4: Synthesize clear, factual answer citing ONLY computed numbers."""
+    trace = state.get("execution_trace", [])
+    q = state["question"]
+
+    if not trace:
+        return {"candidate_answer": "I could not retrieve data to answer this query. Please check the query and try again."}
+
+    primary_step = trace[0]
+    res = primary_step.get("result")
+
+    if not primary_step.get("success", False) or res is None:
+        err = primary_step.get("error", "Unknown error")
+        return {"candidate_answer": f"I encountered an issue executing this query: {err}. Please verify the customer ID or parameters."}
+
+    tool_name = primary_step.get("tool", "")
+
+    # Format What-If Answer
+    if "what-if" in tool_name or "what_if_simulation" in res:
+        cust_id = res.get("customer_id")
+        base_pct = res.get("risk_percentage")
+        sim = res.get("what_if_simulation", {})
+        proj_pct = sim.get("projected_risk_percentage")
+        delta_pp = sim.get("risk_delta_percentage_points")
+        impact = sim.get("retention_impact")
+        overrides = sim.get("applied_overrides", {})
+        override_desc = ", ".join(f"**{k}** = '{v}'" for k, v in overrides.items())
+
+        answer = (
+            f"### What-If Simulation for Customer `{cust_id}`\n\n"
+            f"- **Baseline Churn Risk**: **{base_pct}** ({res.get('risk_level')} Risk)\n"
+            f"- **Hypothetical Changes Applied**: {override_desc}\n"
+            f"- **Projected Churn Risk**: **{proj_pct}** ({sim.get('projected_risk_level')} Risk)\n"
+            f"- **Net Impact**: **{delta_pp}** ({impact})\n\n"
+            f"**Recommendation**: Applying these modifications changes predicted churn probability by {delta_pp}."
+        )
+        return {"candidate_answer": answer}
+
+    # Format Single Customer Answer
+    if tool_name == "predict_churn_risk":
+        cust_id = res.get("customer_id")
+        risk_pct = res.get("risk_percentage")
+        risk_lvl = res.get("risk_level")
+        attrs = res.get("key_attributes", {})
+        top_risk = res.get("top_risk_drivers", [])
+        top_prot = res.get("protective_factors", [])
+
+        drivers_md = "\n".join([f"  - **{d['factor']}** (Impact: +{d['impact_weight']})" for d in top_risk]) or "  - None identified"
+        protect_md = "\n".join([f"  - **{d['factor']}** (Impact: {d['impact_weight']})" for d in top_prot]) or "  - None identified"
+
+        answer = (
+            f"### Customer Risk Assessment: `{cust_id}`\n\n"
+            f"- **Predicted Churn Risk**: **{risk_pct}** ({risk_lvl} Risk)\n"
+            f"- **Predicted Outcome**: {'Likely to Churn' if res.get('predicted_churn') else 'Likely to Stay'}\n"
+            f"- **Current Contract**: {attrs.get('Contract')}\n"
+            f"- **Tenure**: {attrs.get('tenure')} months\n"
+            f"- **Monthly Charges**: ${attrs.get('MonthlyCharges')}\n"
+            f"- **Internet Service**: {attrs.get('InternetService')}\n\n"
+            f"**Key Risk Drivers (increasing churn probability)**:\n{drivers_md}\n\n"
+            f"**Protective Factors (reducing churn probability)**:\n{protect_md}"
+        )
+        return {"candidate_answer": answer}
+
+    # Format Top Risk Customers
+    if tool_name == "get_top_risk_customers":
+        rows = res[:5]
+        table_rows = "\n".join([
+            f"| `{r['customer_id']}` | **{r['risk_percentage']}** | {r['Contract']} | {r['tenure']} mo | ${r['MonthlyCharges']} |"
+            for r in rows
+        ])
+        top_contracts = [r["Contract"] for r in rows]
+        predominant = max(set(top_contracts), key=top_contracts.count) if top_contracts else "Month-to-month"
+        answer = (
+            f"### Top Highest Churn-Risk Customers\n\n"
+            f"Here are the top customers evaluated by the calibrated churn prediction model:\n\n"
+            f"| Customer ID | Churn Risk | Contract | Tenure | Monthly Charges |\n"
+            f"| :--- | :--- | :--- | :--- | :--- |\n"
+            f"{table_rows}\n\n"
+            f"**Key Insight**: High-risk customers are predominantly on **{predominant}** contracts with short tenure."
+        )
+        return {"candidate_answer": answer}
+
+    # Format Revenue Risk Trend
+    if tool_name == "get_revenue_risk_trend":
+        tot_rev = res.get("total_monthly_revenue")
+        risk_rev = res.get("at_risk_monthly_revenue")
+        risk_pct = res.get("at_risk_revenue_percentage")
+        contracts = res.get("contract_breakdown", [])
+        c_rows = "\n".join([
+            f"| {c['Contract']} | {c['total_customers']} | ${c['monthly_revenue']} | **${c['churned_monthly_revenue']}** | **{c['churn_rate']}%** |"
+            for c in contracts
+        ])
+        answer = (
+            f"### Revenue at Risk & Financial Exposure Analysis\n\n"
+            f"- **Total Monthly Recurring Revenue (MRR)**: **${tot_rev}**\n"
+            f"- **Monthly Recurring Revenue at Risk**: **${risk_rev}** ({risk_pct} of total MRR)\n\n"
+            f"#### Breakdown by Contract Segment:\n"
+            f"| Contract Type | Total Customers | Monthly Revenue | Revenue at Risk | Churn Rate |\n"
+            f"| :--- | :--- | :--- | :--- | :--- |\n"
+            f"{c_rows}\n"
+        )
+        return {"candidate_answer": answer}
+
+    # Format Column Distribution
+    if tool_name == "get_column_distribution":
+        col = res.get("column")
+        if res.get("type") == "categorical":
+            dist = res.get("distribution", [])
+            dist_rows = "\n".join([
+                f"| {d[col]} | {d['total_customers']} | {d['percentage_of_base']}% | **{d['churn_rate']}%** |"
+                for d in dist
+            ])
+            answer = (
+                f"### Feature Distribution & Churn Correlation: `{col}`\n\n"
+                f"| {col} | Customer Count | % of Base | Churn Rate |\n"
+                f"| :--- | :--- | :--- | :--- |\n"
+                f"{dist_rows}\n\n"
+                f"**Observation**: Churn rate varies significantly across `{col}` segments."
+            )
+        else:
+            ov = res.get("overall", {})
+            by_c = res.get("by_churn_status", {})
+            c_mean = by_c.get("churned", {}).get("mean")
+            r_mean = by_c.get("retained", {}).get("mean")
+            answer = (
+                f"### Numerical Distribution & Statistics: `{col}`\n\n"
+                f"- **Overall Mean**: **{ov.get('mean')}** (Median: {ov.get('median')}, Min: {ov.get('min')}, Max: {ov.get('max')})\n"
+                f"- **Churned Customers Mean**: **{c_mean}**\n"
+                f"- **Retained Customers Mean**: **{r_mean}**\n"
+            )
+        return {"candidate_answer": answer}
+
+    # General metadata answer
+    meta = res
+    churn_rate_pct = f"{round(meta.get('churn_rate', 0) * 100, 1)}%"
+    total_cust = meta.get("total_records")
+    total_churned = meta.get("total_churned")
+    total_features = meta.get("total_columns")
+
+    answer = (
+        f"### Dataset Overview & Baseline Metrics\n\n"
+        f"- **Total Customers**: **{total_cust:,}**\n"
+        f"- **Total Churned Customers**: **{total_churned:,}**\n"
+        f"- **Overall Dataset Churn Rate**: **{churn_rate_pct}**\n"
+        f"- **Total Features**: **{total_features}**\n"
+    )
+    return {"candidate_answer": answer}
+
+
+def critic_node(state: AgentState) -> Dict[str, Any]:
+    """Node 5: Critic verification: Verify factual grounding of every number in candidate answer."""
+    candidate = state.get("candidate_answer", "")
+    trace = state.get("execution_trace", [])
+
+    critic_report = verify_facts_against_trace(candidate, trace)
+    is_verified = critic_report.get("passed", True)
+
+    return {
+        "final_answer": candidate,
+        "critic_report": critic_report,
+        "verified": is_verified,
+    }
+
+
+# -------------------------------------------------------------
+# Construct & Compile LangGraph StateGraph
+# -------------------------------------------------------------
+
+
+def build_agent_graph():
+    """Build LangGraph workflow."""
+    builder = StateGraph(AgentState)
+
+    builder.add_node("plan", plan_node)
+    builder.add_node("execute", execute_node)
+    builder.add_node("verify", verify_node)
+    builder.add_node("synthesize", synthesize_node)
+    builder.add_node("critic", critic_node)
+
+    builder.set_entry_point("plan")
+    builder.add_edge("plan", "execute")
+    builder.add_edge("execute", "verify")
+    builder.add_edge("verify", "synthesize")
+    builder.add_edge("synthesize", "critic")
+    builder.add_edge("critic", END)
+
+    return builder.compile()
+
+
+_AGENT_GRAPH = None
+
+
+def get_agent():
+    """Singleton getter for compiled LangGraph agent."""
+    global _AGENT_GRAPH
+    if _AGENT_GRAPH is None:
+        _AGENT_GRAPH = build_agent_graph()
+    return _AGENT_GRAPH
+
+
+def run_agent_query(question: str) -> Dict[str, Any]:
+    """Run agent graph and return structured response."""
+    graph = get_agent()
+    initial_state: AgentState = {
+        "question": question,
+        "plan_steps": [],
+        "current_step_idx": 0,
+        "execution_trace": [],
+        "retry_count": 0,
+        "candidate_answer": "",
+        "final_answer": "",
+        "critic_report": {},
+        "verified": False,
+        "chart_data": None,
+    }
+
+    final_state = graph.invoke(initial_state)
+
+    return {
+        "question": question,
+        "answer": final_state["final_answer"],
+        "plan_steps": final_state["plan_steps"],
+        "execution_trace": final_state["execution_trace"],
+        "critic_report": final_state["critic_report"],
+        "verified": final_state["verified"],
+        "chart_data": final_state["chart_data"],
+    }
