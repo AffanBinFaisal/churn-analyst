@@ -70,13 +70,13 @@ In customer churn analytics, **ROC-AUC (Area Under the ROC Curve)** is the prima
 
 ## 4. Agent Architecture: Multi-Step Planning & Zero-Hallucination
 
-The agent is built as a compiled **LangGraph StateGraph** operating across five specialized stages:
+The agent is a compiled **LangGraph** graph. Every routing decision is made by the LLM:
 
-1. **`plan` Node**: Deconstructs user intent into ordered execution sub-goals (e.g. single customer risk lookup, what-if parameter comparison, segment cross-tabulation, or financial exposure).
-2. **`execute` Node**: Dispatches tasks to restricted execution tools (`predict_churn_risk`, `get_top_risk_customers`, `get_revenue_risk_trend`, `get_column_distribution`, or sandboxed pandas execution).
-3. **`verify` Node (Self-Correction)**: Automatically tests execution results for exceptions or empty result sets. If an error is caught, it auto-repairs and executes fallback logic before proceeding.
-4. **`synthesize` Node**: Formulates concise, structured answers citing *exclusively* numbers produced during tool execution.
-5. **`critic` Node (Strict Zero-Hallucination)**: An independent verification pass parses all quantitative figures in the candidate answer, cross-references them against the numeric trace of computed tool results, and rejects unverified numbers.
+1. **`plan`**: The model decides if the question belongs on this churn dataset, whether any tool is needed, and which tools/arguments to use. Off-topic questions (sports, trivia, weather) get a direct refusal and **zero tool calls**.
+2. **`execute`**: Runs only the tools the planner named. Nothing is selected by keyword matching.
+3. **`verify`**: On tool failure, errors go back to `plan` so the model can repair arguments or drop tools.
+4. **`synthesize`**: The model writes the user-facing answer from the tool trace, or uses the planner's direct reply when no tools ran.
+5. **`critic`**: Checks that numbers in tool-backed answers appear in the execution trace.
 
 ---
 
@@ -85,6 +85,9 @@ The agent is built as a compiled **LangGraph StateGraph** operating across five 
 ### Prerequisites
 - Python 3.10+
 - Node.js 18+
+- An `OPENROUTER_API_KEY` or `GROQ_API_KEY` — the planner is LLM-driven and will not fall back to keyword matching
+
+Copy `.env.example` to `.env` and set a key before starting the backend.
 
 ### 1. Backend Setup
 ```bash
@@ -114,15 +117,117 @@ Runs 16 comprehensive benchmark questions and reports exact accuracy, latency, a
 
 ---
 
-## 6. Docker Deployment
-```bash
-docker-compose up --build
-```
-This builds and launches both the backend API and frontend application.
+## 6. Rate Limiting
+
+The API applies **per-IP sliding-window rate limits** via middleware (`backend/rate_limit.py`). This protects expensive LLM and model endpoints from abuse.
+
+| Endpoint group | Default limit | Env variable |
+|---|---|---|
+| `POST /api/chat` | 12 / minute | `RATE_LIMIT_CHAT` |
+| `POST /api/predict/*`, sandbox | 30 / minute | `RATE_LIMIT_PREDICT` |
+| Other `/api/*` reads | 120 / minute | `RATE_LIMIT_DEFAULT` |
+
+When exceeded, the API returns **HTTP 429** with a `Retry-After` header and a JSON body explaining the wait time. Response headers include `X-RateLimit-Limit` and `X-RateLimit-Remaining`.
+
+This is an in-memory limiter — suitable for single-process local/demo use. For multi-worker production, swap the store for Redis.
 
 ---
 
-## 7. Disclosure of AI Tool Use
+## 7. Caching
+
+The API uses an in-memory **TTL LRU cache** (`backend/cache.py`) so repeated questions and analytics do not recompute or re-call the LLM.
+
+| Layer | What is cached | Default TTL |
+|---|---|---|
+| Dataset | Cleaned dataframe (process lifetime) | until restart |
+| Analytics tools | Cohorts, revenue, distributions, correlations, etc. | 10 minutes (`CACHE_TTL_ANALYTICS`) |
+| Predictions | Customer scores, what-if, top-risk, feature importance | 10 minutes (`CACHE_TTL_PREDICT`) |
+| Chat | Identical questions (case-insensitive) | 5 minutes (`CACHE_TTL_CHAT`) |
+| Chat (semantic) | Paraphrased questions via embedding similarity | same TTL as chat |
+
+GET analytics endpoints also send `Cache-Control`. Chat responses include `X-Cache: HIT-EXACT|HIT-SEMANTIC|MISS`, optional `X-Cache-Similarity`, and JSON fields `cached`, `cache_match`, `cache_similarity`, and `matched_question`. Inspect `/health` or `GET /api/cache/stats`; clear with `POST /api/cache/clear`.
+
+**Semantic matching** uses OpenRouter embeddings (`EMBEDDING_MODEL`, default `qwen/qwen3-embedding-8b`) and cosine similarity above `CACHE_SEMANTIC_THRESHOLD` (default `0.88`). Guards block mismatched customer IDs, conflicting numbers, or very different question lengths. Requires `OPENROUTER_API_KEY`; disable with `CACHE_SEMANTIC_ENABLED=false`.
+
+Disable all caching with `CACHE_ENABLED=false`.
+
+---
+
+## 8. Free public deploy
+
+The Docker image serves **the React UI and the FastAPI API on one URL**. That is the cheapest path: one free host, no CORS setup, no separate frontend project.
+
+You still need an `OPENROUTER_API_KEY` or `GROQ_API_KEY`. Hosting is free; the LLM provider is not (OpenRouter has free models).
+
+Push the repo to GitHub first, then pick one host:
+
+### Option A — Hugging Face Spaces (recommended, $0)
+
+Best fit for this stack: enough RAM for pandas/sklearn, Docker, no credit card.
+
+1. Open [huggingface.co/new-space](https://huggingface.co/new-space)
+2. SDK: **Docker**. Hardware: **CPU basic**. Visibility: public or private.
+3. After the Space is created, use **Files → Upload** or connect the GitHub repo so these files are present: `Dockerfile`, `backend/`, `frontend/`, `notebook/data.csv`.
+4. In the Space **Settings → Variables and secrets**, add:
+   - `OPENROUTER_API_KEY` (secret)
+   - `PORT=8000`
+   - optional: `GROQ_API_KEY`, `DEFAULT_MODEL=openrouter/free`
+5. Space Settings → **App port** = `8000` (or add this YAML at the top of a Space `README.md`):
+
+```yaml
+---
+title: Adept Churn Analyst
+sdk: docker
+app_port: 8000
+---
+```
+
+6. Wait for the build. Open `https://huggingface.co/spaces/<you>/<space>` — the UI loads from the same origin as `/api/chat` and `/health`.
+
+Free Spaces sleep after idle time. The first request after sleep can take ~30–60s while the container and model warm up.
+
+### Option B — Render (free web service)
+
+1. Push this repo to GitHub.
+2. Go to [render.com](https://render.com) → **New → Blueprint**, or **New Web Service** and point at the repo.
+3. Docker runtime; health check path `/health`; instance type **Free**.
+4. Set secret `OPENROUTER_API_KEY`. `render.yaml` already declares the rest.
+5. After deploy, the public URL is both the dashboard and the API (`/health`, `/docs`).
+
+Free Render services spin down after ~15 minutes idle. The first request after that is slow.
+
+### Option C — Split UI (Vercel) + API (Render)
+
+Only needed if you want a separate frontend URL.
+
+1. Deploy the backend with Option B.
+2. In [vercel.com](https://vercel.com), import the repo, set **Root Directory** to `frontend`.
+3. Build command `npm run build`, output `dist`.
+4. Environment variable (Production): `VITE_API_BASE_URL=https://<your-service>.onrender.com` (no trailing slash).
+5. On Render, set `CORS_ORIGINS` to your Vercel URL, e.g. `https://adept.vercel.app`.
+
+### After it is live
+
+| Check | URL |
+|---|---|
+| UI | `/` |
+| Health | `/health` |
+| API docs | `/docs` |
+| Chat | `POST /api/chat` |
+
+If chat answers “LLM is not configured”, the API key secret was not picked up — restart the service after saving it.
+
+---
+
+## 9. Docker locally
+```bash
+docker compose up --build
+```
+This builds the UI and API into one container on port 8000. Copy `.env.example` to `.env` and set a key first.
+
+---
+
+## 10. Disclosure of AI Tool Use
 In accordance with the assessment brief:
 - **AI Coding Assistants**: Claude / Gemini were utilized for scaffolding boilerplate, structuring graph node abstractions, and crafting the evaluation test harness.
 - **Validation**: All data cleaning logic, mathematical derivations, model pipelines, and tool sandbox boundaries were rigorously audited and verified locally.

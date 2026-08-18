@@ -31,6 +31,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from backend.cache import predict_cached
 from backend.data_pipeline import (
     CATEGORICAL_COLS,
     ID_COL,
@@ -208,6 +209,74 @@ def _extract_top_factors(
     return risk_drivers[:top_k], protective_factors[:top_k]
 
 
+def _align_service_flags(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep internet/phone add-on labels consistent with the parent service."""
+    if row.get("InternetService") == "No":
+        for col in (
+            "OnlineSecurity",
+            "OnlineBackup",
+            "DeviceProtection",
+            "TechSupport",
+            "StreamingTV",
+            "StreamingMovies",
+        ):
+            row[col] = "No internet service"
+    if str(row.get("PhoneService")) == "No":
+        row["MultipleLines"] = "No phone service"
+    return row
+
+
+def _build_new_customer_row(
+    df: pd.DataFrame, features: Dict[str, Any]
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Build a complete feature row without copying another customer.
+
+    Unspecified categoricals use the dataset mode. A true new join defaults to
+    tenure 0 and TotalCharges = tenure * MonthlyCharges. The churn label is omitted.
+    """
+    allowed = set(CATEGORICAL_COLS + NUMERICAL_COLS + BINARY_COLS)
+    supplied = {k: v for k, v in (features or {}).items() if k in allowed}
+    row: Dict[str, Any] = {}
+    imputed: List[str] = []
+
+    for col in CATEGORICAL_COLS:
+        if col in supplied and supplied[col] not in (None, ""):
+            row[col] = supplied[col]
+        else:
+            row[col] = str(df[col].mode().iloc[0])
+            imputed.append(col)
+
+    for col in BINARY_COLS:
+        if col in supplied and supplied[col] not in (None, ""):
+            row[col] = int(supplied[col])
+        else:
+            row[col] = 0
+            imputed.append(col)
+
+    if "tenure" in supplied and supplied["tenure"] not in (None, ""):
+        row["tenure"] = int(float(supplied["tenure"]))
+    else:
+        row["tenure"] = 0
+        imputed.append("tenure")
+
+    if "MonthlyCharges" in supplied and supplied["MonthlyCharges"] not in (None, ""):
+        row["MonthlyCharges"] = float(supplied["MonthlyCharges"])
+    else:
+        row["MonthlyCharges"] = float(df["MonthlyCharges"].median())
+        imputed.append("MonthlyCharges")
+
+    if "TotalCharges" in supplied and supplied["TotalCharges"] not in (None, ""):
+        row["TotalCharges"] = float(supplied["TotalCharges"])
+    else:
+        row["TotalCharges"] = round(float(row["tenure"]) * float(row["MonthlyCharges"]), 2)
+        imputed.append("TotalCharges")
+
+    row = _align_service_flags(row)
+    row[ID_COL] = "NEW"
+    return row, imputed
+
+
+@predict_cached
 def predict_churn_risk(
     customer_id: Optional[str] = None,
     custom_features: Optional[Dict[str, Any]] = None,
@@ -221,6 +290,8 @@ def predict_churn_risk(
     3. New Hypothetical Customer: Pass `custom_features`
     """
     model, df, metrics = load_model()
+    is_new_customer = False
+    imputed_fields: List[str] = []
 
     if customer_id:
         customer_rows = df[df[ID_COL].astype(str).str.strip().str.upper() == str(customer_id).strip().upper()]
@@ -228,10 +299,8 @@ def predict_churn_risk(
             raise ValueError(f"Customer ID '{customer_id}' not found in dataset.")
         raw_row = customer_rows.iloc[0].to_dict()
     elif custom_features:
-        # Fill defaults with medians/modes
-        raw_row = df.iloc[0].to_dict()
-        raw_row[ID_COL] = "HYPOTHETICAL"
-        raw_row.update(custom_features)
+        raw_row, imputed_fields = _build_new_customer_row(df, custom_features)
+        is_new_customer = True
     else:
         raise ValueError("Must provide either customer_id or custom_features.")
 
@@ -240,13 +309,19 @@ def predict_churn_risk(
     baseline_prob = float(model.predict_proba(baseline_df)[0][1])
     risk_drivers, protective_factors = _extract_top_factors(model, baseline_df)
 
+    actual_churn = None
+    if not is_new_customer and TARGET_COL in raw_row and raw_row[TARGET_COL] is not None:
+        actual_churn = int(raw_row[TARGET_COL])
+
     result: Dict[str, Any] = {
-        "customer_id": raw_row.get(ID_COL, "HYPOTHETICAL"),
+        "customer_id": None if is_new_customer else raw_row.get(ID_COL),
+        "is_new_customer": is_new_customer,
+        "imputed_fields": imputed_fields,
         "risk_score": round(baseline_prob, 4),
         "risk_percentage": f"{round(baseline_prob * 100, 1)}%",
         "risk_level": "High" if baseline_prob >= 0.6 else ("Medium" if baseline_prob >= 0.35 else "Low"),
         "predicted_churn": bool(baseline_prob >= 0.5),
-        "actual_churn": int(raw_row[TARGET_COL]) if TARGET_COL in raw_row else None,
+        "actual_churn": actual_churn,
         "key_attributes": {
             "tenure": raw_row.get("tenure"),
             "Contract": raw_row.get("Contract"),
@@ -254,6 +329,8 @@ def predict_churn_risk(
             "InternetService": raw_row.get("InternetService"),
             "PaymentMethod": raw_row.get("PaymentMethod"),
             "TechSupport": raw_row.get("TechSupport"),
+            "OnlineSecurity": raw_row.get("OnlineSecurity"),
+            "PaperlessBilling": raw_row.get("PaperlessBilling"),
         },
         "top_risk_drivers": risk_drivers,
         "protective_factors": protective_factors,
@@ -284,6 +361,7 @@ def predict_churn_risk(
     return result
 
 
+@predict_cached
 def get_top_risk_customers(limit: int = 10, contract: Optional[str] = None) -> List[Dict[str, Any]]:
     """Retrieve top N highest churn-risk customers."""
     model, df, _ = load_model()
@@ -315,6 +393,7 @@ def get_top_risk_customers(limit: int = 10, contract: Optional[str] = None) -> L
     return results
 
 
+@predict_cached
 def get_best_customers(limit: int = 5, sort_by: str = "highest_spend") -> List[Dict[str, Any]]:
     """Retrieve top highest-value / most loyal customers (lowest churn risk & highest lifetime spend)."""
     model, df, _ = load_model()
@@ -346,6 +425,7 @@ def get_best_customers(limit: int = 5, sort_by: str = "highest_spend") -> List[D
     return results
 
 
+@predict_cached
 def get_global_feature_importance(top_k: int = 10) -> Dict[str, Any]:
     """Retrieve global logistic regression odds-ratios and feature coefficients."""
     model, _, metrics = load_model()
@@ -375,7 +455,7 @@ def get_global_feature_importance(top_k: int = 10) -> Dict[str, Any]:
 
     return {
         "model_type": "Calibrated Logistic Regression (Class-Balanced)",
-        "test_roc_auc": metrics.get("test_roc_auc", 0.8408),
+        "test_roc_auc": metrics.get("roc_auc", metrics.get("test_roc_auc")),
         "top_risk_increasing_features": drivers[:top_k],
         "top_risk_reducing_features": protective[:top_k],
     }

@@ -85,12 +85,17 @@ def verify_facts_against_trace(
     answer: str, execution_trace: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
     """Critic verification: Ensures every specific numerical figure in answer traces back to computed data."""
-    if not answer:
+    if not execution_trace:
         return {
             "passed": True,
+            "verified": True,
+            "hallucination_detected": False,
+            "total_claims": 0,
+            "verified_count": 0,
+            "unverified_count": 0,
             "verified_numbers": [],
             "unverified_numbers": [],
-            "hallucination_detected": False,
+            "critic_verdict": "Direct reply — planner used no tools, so there is no numeric trace to ground.",
         }
 
     # 1. Collect all real computed numbers from all executed steps

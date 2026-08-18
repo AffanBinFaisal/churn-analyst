@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from backend.cache import analytics_cached
 from backend.data_pipeline import get_dataset, ID_COL, TARGET_COL, CATEGORICAL_COLS, NUMERICAL_COLS, BINARY_COLS
 
 # Allowed safe built-ins for sandboxed query execution
@@ -176,6 +177,7 @@ def _format_output(val: Any) -> Tuple[Any, int]:
 # -------------------------------------------------------------
 
 
+@analytics_cached
 def get_column_distribution(column_name: str) -> Dict[str, Any]:
     """Compute exact distribution and churn correlation for a column."""
     df = get_dataset()
@@ -224,6 +226,7 @@ def get_column_distribution(column_name: str) -> Dict[str, Any]:
         }
 
 
+@analytics_cached
 def get_revenue_risk_trend() -> Dict[str, Any]:
     """Calculate revenue breakdown and financial exposure by churn status and contract type."""
     df = get_dataset()
@@ -255,6 +258,7 @@ def get_revenue_risk_trend() -> Dict[str, Any]:
     }
 
 
+@analytics_cached
 def get_segment_comparison(col_a: str, col_b: Optional[str] = None) -> Dict[str, Any]:
     """Compare customer segments head-to-head across churn rate, spend, and tenure."""
     df = get_dataset()
@@ -289,9 +293,10 @@ def get_segment_comparison(col_a: str, col_b: Optional[str] = None) -> Dict[str,
     }
 
 
+@analytics_cached
 def get_customer_cohort_analysis() -> Dict[str, Any]:
     """Analyze customer tenure cohorts (0-12m, 13-24m, 25-48m, 49-72m) and retention curves."""
-    df = get_dataset()
+    df = get_dataset(copy=True)
 
     bins = [-1, 12, 24, 48, 72]
     labels = ["0–12 Months (New)", "13–24 Months (Early)", "25–48 Months (Established)", "49–72 Months (Mature)"]
@@ -317,6 +322,7 @@ def get_customer_cohort_analysis() -> Dict[str, Any]:
     }
 
 
+@analytics_cached
 def get_payment_method_risk_analysis() -> Dict[str, Any]:
     """Analyze churn risk and financial exposure across payment methods."""
     df = get_dataset()
@@ -347,6 +353,7 @@ def get_payment_method_risk_analysis() -> Dict[str, Any]:
     }
 
 
+@analytics_cached
 def get_senior_citizen_demographic_deepdive() -> Dict[str, Any]:
     """Deep dive demographic comparison of senior citizens vs non-seniors."""
     df = get_dataset()
@@ -376,9 +383,10 @@ def get_senior_citizen_demographic_deepdive() -> Dict[str, Any]:
     }
 
 
+@analytics_cached
 def get_service_bundling_matrix() -> Dict[str, Any]:
     """Analyze how multi-service bundling and protection add-ons drop churn probability."""
-    df = get_dataset()
+    df = get_dataset(copy=True)
 
     addons = ["OnlineSecurity", "OnlineBackup", "DeviceProtection", "TechSupport", "StreamingTV", "StreamingMovies"]
     df["addon_count"] = (df[addons] == "Yes").sum(axis=1)
@@ -403,9 +411,10 @@ def get_service_bundling_matrix() -> Dict[str, Any]:
     }
 
 
+@analytics_cached
 def get_clv_distribution_analysis() -> Dict[str, Any]:
     """Calculate Customer Lifetime Value (CLV) distribution and high-value risk concentration."""
-    df = get_dataset()
+    df = get_dataset(copy=True)
     df["clv"] = df["tenure"] * df["MonthlyCharges"]
 
     q33 = df["clv"].quantile(0.33)
@@ -440,6 +449,7 @@ def get_clv_distribution_analysis() -> Dict[str, Any]:
     }
 
 
+@analytics_cached
 def get_outlier_anomaly_detection() -> Dict[str, Any]:
     """Detect statistical anomalies in customer tenure, billing ratios, and contract behavior."""
     df = get_dataset()
@@ -459,6 +469,7 @@ def get_outlier_anomaly_detection() -> Dict[str, Any]:
     }
 
 
+@analytics_cached
 def get_competitive_risk_summary() -> Dict[str, Any]:
     """Generate executive summary briefing of top risks, protective anchors, and financial exposure."""
     df = get_dataset()
@@ -492,6 +503,7 @@ def get_competitive_risk_summary() -> Dict[str, Any]:
     }
 
 
+@analytics_cached
 def get_feature_correlation_matrix() -> Dict[str, Any]:
     """Calculate linear correlations between numeric/binary customer attributes and Churn."""
     df = get_dataset()
@@ -508,6 +520,7 @@ def get_feature_correlation_matrix() -> Dict[str, Any]:
     }
 
 
+@analytics_cached
 def get_bivariate_cross_tab(row_col: str, col_col: str) -> Dict[str, Any]:
     """Compute 2D cross-tabulation matrix of churn rates between two categorical variables."""
     df = get_dataset()

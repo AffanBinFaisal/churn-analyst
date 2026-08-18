@@ -1,0 +1,21 @@
+# Render Blueprint — one free web service serving UI + API.
+# https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: adept-churn-analyst
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: CORS_ORIGINS
+        value: "*"
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: DEFAULT_MODEL
+        value: openrouter/free
+      - key: CACHE_SEMANTIC_ENABLED
+        value: "true"

@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 import numpy as np
 
+from backend.cache import analytics_cached
+
 DATA_PATH = Path(__file__).resolve().parent.parent / "notebook" / "data.csv"
 
 # Complete feature list
@@ -101,11 +103,21 @@ def clean_dataset(df: pd.DataFrame) -> pd.DataFrame:
     return cleaned
 
 
-def get_dataset() -> pd.DataFrame:
-    """Retrieve cleaned production dataset."""
-    return clean_dataset(load_raw_data())
+_CACHED_CLEAN: Optional[pd.DataFrame] = None
 
 
+def get_dataset(*, copy: bool = False) -> pd.DataFrame:
+    """Return the cleaned dataset. Cached in memory after first load.
+
+    Pass copy=True if the caller will mutate the frame.
+    """
+    global _CACHED_CLEAN
+    if _CACHED_CLEAN is None:
+        _CACHED_CLEAN = clean_dataset(load_raw_data())
+    return _CACHED_CLEAN.copy() if copy else _CACHED_CLEAN
+
+
+@analytics_cached
 def get_dataset_metadata() -> Dict[str, Any]:
     """Retrieve summary statistics and column schema metadata for EDA and Agent reasoning."""
     df = get_dataset()

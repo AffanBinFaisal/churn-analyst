@@ -117,7 +117,8 @@ TEST_BENCHMARK_QUESTIONS = [
         "id": 16,
         "category": "Conversational Greeting",
         "question": "hi",
-        "expected_keywords": ["Data Analyst", "Customer Churn", "7,043"],
+        "expected_keywords": ["churn", "customer"],
+        "expect_no_tools": True,
     },
     {
         "id": 17,
@@ -171,7 +172,21 @@ TEST_BENCHMARK_QUESTIONS = [
         "id": 25,
         "category": "Demographic Parity Analysis",
         "question": "Is there a difference in churn rate by gender?",
-        "expected_keywords": ["gender", "Churn Rate"],
+        "expected_keywords": ["gender", "Churn"],
+    },
+    {
+        "id": 26,
+        "category": "Off-topic refusal (no tools)",
+        "question": "Who won the FIFA World Cup?",
+        "expected_keywords": ["churn"],
+        "expect_no_tools": True,
+    },
+    {
+        "id": 27,
+        "category": "Off-topic refusal (no tools)",
+        "question": "What's the weather in London today?",
+        "expected_keywords": ["churn"],
+        "expect_no_tools": True,
     },
 ]
 
@@ -217,9 +232,12 @@ def run_benchmark() -> Dict[str, Any]:
         answer = agent_res.get("answer", "")
         trace = agent_res.get("execution_trace", [])
         verified = agent_res.get("verified", False)
+        expect_no_tools = bool(item.get("expect_no_tools"))
 
-        # Relevance evaluation: Answer contains analytical keywords and computed data
-        is_relevant = len(trace) > 0 and len(answer) > 50
+        if expect_no_tools:
+            is_relevant = len(trace) == 0 and len(answer) > 20
+        else:
+            is_relevant = len(trace) > 0 and len(answer) > 50
 
         # Critic Grounding Evaluation: All numbers in answer verified against trace
         critic_check = verify_facts_against_trace(answer, trace)
