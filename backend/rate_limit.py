@@ -69,7 +69,7 @@ def _route_limit(path: str) -> Tuple[int, int]:
     predict_limit = os.getenv("RATE_LIMIT_PREDICT", "30/minute")
     default_limit = os.getenv("RATE_LIMIT_DEFAULT", "120/minute")
 
-    if path == "/api/chat":
+    if path in ("/api/chat", "/api/chat/stream"):
         return _parse_limit(chat_limit)
     if path.startswith("/api/predict") or path == "/api/data/sandbox-query":
         return _parse_limit(predict_limit)

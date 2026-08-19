@@ -143,6 +143,196 @@ function InlineChart({ chart }) {
   )
 }
 
+function LiveProcessing({ progress }) {
+  if (!progress) return null
+  const { steps, planSteps, status } = progress
+
+  return (
+    <div className="live-processing">
+      {status && <div className="live-status">{status}</div>}
+      {planSteps?.length > 0 && (
+        <div className="live-plan">
+          <div className="live-section-label">Plan</div>
+          {planSteps.map((step, i) => (
+            <div key={i} className="live-step done">{step}</div>
+          ))}
+        </div>
+      )}
+      {steps?.length > 0 && (
+        <div className="live-steps">
+          <div className="live-section-label">Pipeline</div>
+          {steps.map((step, i) => (
+            <div key={`${step.id}-${i}`} className={`live-step ${step.status}`}>
+              <span className={`live-step-icon ${step.status}`}>
+                {step.status === 'running' && <span className="step-spinner" />}
+                {step.status === 'done' && '✓'}
+                {step.status === 'warn' && '!'}
+                {step.status === 'error' && '✗'}
+                {step.status === 'retry' && '↻'}
+              </span>
+              <div className="live-step-body">
+                <div className="live-step-label">{step.label}</div>
+                {step.detail && <div className="live-step-detail">{step.detail}</div>}
+                {step.error && <div className="live-step-error">{step.error}</div>}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function createProgressState() {
+  return { steps: [], planSteps: [], status: 'Starting…', tools: {}, toolSeq: 0 }
+}
+
+function applyStreamEvent(progress, event) {
+  const next = {
+    steps: [...progress.steps],
+    planSteps: [...progress.planSteps],
+    status: progress.status,
+    tools: { ...progress.tools },
+    toolSeq: progress.toolSeq || 0,
+  }
+
+  const upsertNode = (node, label, status, detail) => {
+    const id = `node-${node}`
+    const idx = next.steps.findIndex(s => s.id === id)
+    const prev = idx >= 0 ? next.steps[idx] : null
+    const entry = {
+      id,
+      kind: 'node',
+      node,
+      label: label || prev?.label || node,
+      status,
+      detail: detail || prev?.detail,
+    }
+    if (idx >= 0) next.steps[idx] = entry
+    else next.steps.push(entry)
+  }
+
+  switch (event.type) {
+    case 'status':
+      next.status = event.message
+      break
+    case 'cache_hit':
+      next.status = event.message || 'Served from cache'
+      next.steps.push({
+        id: 'cache-hit',
+        kind: 'cache',
+        label: 'Cache hit',
+        status: 'done',
+        detail: event.cache_match === 'semantic' && event.cache_similarity != null
+          ? `Semantic match (${Math.round(event.cache_similarity * 100)}%)`
+          : 'Exact match',
+      })
+      break
+    case 'node_start':
+      upsertNode(event.node, event.label || event.node, 'running', event.message)
+      next.status = event.message || event.label
+      break
+    case 'node_done':
+      upsertNode(event.node, event.label || event.node, event.status || 'done', event.message)
+      next.status = event.message || next.status
+      break
+    case 'plan':
+      next.planSteps = event.plan_steps || []
+      if (event.tools?.length) {
+        next.status = `Plan ready — ${event.tools.length} tool(s): ${event.tools.join(', ')}`
+      }
+      break
+    case 'tool_start': {
+      const id = `tool-${event.tool}-${next.toolSeq++}`
+      next.tools[event.tool] = { status: 'running', args: event.args, id }
+      const argText = event.args
+        ? Object.entries(event.args).map(([k, v]) => `${k}: ${v}`).join(', ')
+        : undefined
+      next.steps.push({
+        id,
+        kind: 'tool',
+        label: event.tool,
+        status: 'running',
+        detail: argText,
+      })
+      next.status = `Running ${event.tool}…`
+      break
+    }
+    case 'tool_done': {
+      const toolMeta = Object.values(next.tools).find(t => t.status === 'running')
+      const id = toolMeta?.id || `tool-${event.tool}`
+      const idx = next.steps.findIndex(s => s.id === id)
+      const entry = {
+        id,
+        kind: 'tool',
+        label: event.tool,
+        status: event.success ? 'done' : 'error',
+        detail: event.success ? (event.has_chart ? 'Chart data ready' : 'Complete') : undefined,
+        error: event.error,
+      }
+      if (idx >= 0) next.steps[idx] = { ...next.steps[idx], ...entry }
+      else next.steps.push(entry)
+      next.tools[event.tool] = { status: event.success ? 'done' : 'error' }
+      next.status = event.success ? `${event.tool} complete` : `${event.tool} failed`
+      break
+    }
+    case 'retry':
+      next.steps.push({
+        id: `retry-${event.attempt}`,
+        kind: 'retry',
+        label: `Retry attempt ${event.attempt}`,
+        status: 'retry',
+        detail: event.message,
+      })
+      next.status = event.message
+      break
+    case 'critic':
+      next.steps.push({
+        id: 'critic-result',
+        kind: 'critic',
+        label: 'Fact check',
+        status: event.passed ? 'done' : 'warn',
+        detail: event.verdict,
+      })
+      break
+    default:
+      break
+  }
+  return next
+}
+
+async function consumeChatStream(response, onEvent) {
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let finalResult = null
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const parts = buffer.split('\n\n')
+    buffer = parts.pop() || ''
+    for (const part of parts) {
+      const line = part.split('\n').find(l => l.startsWith('data: '))
+      if (!line) continue
+      const event = JSON.parse(line.slice(6))
+      onEvent(event)
+      if (event.type === 'done') finalResult = event
+    }
+  }
+
+  if (buffer.trim()) {
+    const line = buffer.split('\n').find(l => l.startsWith('data: '))
+    if (line) {
+      const event = JSON.parse(line.slice(6))
+      onEvent(event)
+      if (event.type === 'done') finalResult = event
+    }
+  }
+  return finalResult
+}
+
 function riskClass(score) {
   if (score >= 0.6) return 'high'
   if (score >= 0.35) return 'med'
@@ -215,33 +405,57 @@ export default function App() {
     setMessages(prev => [...prev, { role: 'user', text: textToSend }])
     if (!customPrompt) setInput('')
     setLoading(true)
+
+    const streamMsgId = Date.now()
+    setMessages(prev => [...prev, {
+      id: streamMsgId,
+      role: 'assistant',
+      streaming: true,
+      progress: createProgressState(),
+    }])
+
+    const updateProgress = (event) => {
+      setMessages(prev => prev.map(msg =>
+        msg.id === streamMsgId
+          ? { ...msg, progress: applyStreamEvent(msg.progress || createProgressState(), event) }
+          : msg
+      ))
+    }
+
     try {
-      const response = await apiFetch(`${API_BASE}/api/chat`, {
+      const response = await apiFetch(`${API_BASE}/api/chat/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: textToSend }),
       })
       if (!response.ok) throw new Error(`Request failed (${response.status})`)
-      const data = await response.json()
-      setMessages(prev => [...prev, {
-        role: 'assistant',
-        text: data.answer,
-        plan_steps: data.plan_steps,
-        critic_report: data.critic_report,
-        verified: data.verified,
-        chart_data: data.chart_data,
-        tools_used: data.tools_used || [],
-        cached: Boolean(data.cached),
-        cache_match: data.cache_match || null,
-        cache_similarity: data.cache_similarity ?? null,
-        matched_question: data.matched_question || null,
-      }])
+
+      const data = await consumeChatStream(response, updateProgress)
+      if (!data?.answer) throw new Error('Stream ended without a response')
+
+      setMessages(prev => prev.map(msg =>
+        msg.id === streamMsgId
+          ? {
+              role: 'assistant',
+              text: data.answer,
+              plan_steps: data.plan_steps,
+              critic_report: data.critic_report,
+              verified: data.verified,
+              chart_data: data.chart_data,
+              tools_used: data.tools_used || [],
+              cached: Boolean(data.cached),
+              cache_match: data.cache_match || null,
+              cache_similarity: data.cache_similarity ?? null,
+              matched_question: data.matched_question || null,
+            }
+          : msg
+      ))
     } catch (err) {
-      setMessages(prev => [...prev, {
+      setMessages(prev => prev.filter(msg => msg.id !== streamMsgId).concat([{
         role: 'assistant',
         text: `**Error:** ${err.message}`,
         verified: false,
-      }])
+      }]))
     } finally {
       setLoading(false)
     }
@@ -357,9 +571,18 @@ export default function App() {
                     <div key={idx} className={`message-row ${msg.role}`}>
                       <div className="msg-avatar">{msg.role === 'user' ? 'You' : 'AI'}</div>
                       <div className="msg-bubble">
-                        <RenderMarkdown content={msg.text} />
-                        {msg.chart_data && <InlineChart chart={msg.chart_data} />}
-                        {msg.role === 'assistant' && (msg.plan_steps || msg.critic_report) && (
+                        {msg.streaming ? (
+                          <>
+                            <div className="typing-dots"><span /><span /><span /></div>
+                            <LiveProcessing progress={msg.progress} />
+                          </>
+                        ) : (
+                          <>
+                            <RenderMarkdown content={msg.text} />
+                            {msg.chart_data && <InlineChart chart={msg.chart_data} />}
+                          </>
+                        )}
+                        {!msg.streaming && msg.role === 'assistant' && (msg.plan_steps || msg.critic_report) && (
                           <details className="trace-drawer">
                             <summary className="trace-summary">
                               <span>
@@ -399,15 +622,6 @@ export default function App() {
                       </div>
                     </div>
                   ))}
-                  {loading && (
-                    <div className="message-row assistant">
-                      <div className="msg-avatar">AI</div>
-                      <div className="msg-bubble">
-                        <div className="typing-dots"><span /><span /><span /></div>
-                        <div className="loading-text">Planning and executing…</div>
-                      </div>
-                    </div>
-                  )}
                   <div ref={messagesEndRef} />
                 </div>
 

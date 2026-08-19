@@ -11,13 +11,13 @@ from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 load_dotenv()
 
-from backend.agent import run_agent_query
+from backend.agent import run_agent_query, stream_agent_query
 from backend.cache import CACHE, clear_all_caches
 from backend.rate_limit import RateLimitMiddleware
 from backend.data_pipeline import get_dataset, get_dataset_metadata
@@ -212,6 +212,45 @@ def predict_hypothetical(req: HypotheticalCustomerRequest) -> Dict[str, Any]:
 @app.post("/api/data/sandbox-query")
 def run_sandbox_query(req: QueryCodeRequest) -> Dict[str, Any]:
     return run_restricted_pandas(req.code)
+
+
+@app.post("/api/chat/stream")
+def chat_agent_stream(req: ChatRequest) -> StreamingResponse:
+    try:
+        return StreamingResponse(
+            stream_agent_query(req.message),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+    except Exception as exc:
+        def _error_stream():
+            import json
+            payload = {
+                "type": "done",
+                "question": req.message,
+                "answer": f"An unexpected error occurred while processing: {str(exc)}",
+                "plan_steps": ["Error encountered during planning"],
+                "execution_trace": [{"error": str(exc), "success": False}],
+                "critic_report": {"passed": False, "verdict": "Execution Error"},
+                "verified": False,
+                "chart_data": None,
+                "tools_used": [],
+                "needs_tools": False,
+                "cached": False,
+                "cache_match": None,
+                "cache_similarity": None,
+            }
+            yield f"data: {json.dumps(payload)}\n\n"
+
+        return StreamingResponse(
+            _error_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
 
 @app.post("/api/chat")

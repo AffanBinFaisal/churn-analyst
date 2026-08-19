@@ -5,8 +5,12 @@ which tools to run, how to repair failures, and how to phrase the answer.
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional, TypedDict
+from typing import Any, Callable, Dict, Generator, List, Optional, TypedDict
+import contextvars
+import json
 import os
+import queue
+import threading
 
 from langgraph.graph import END, StateGraph
 
@@ -64,6 +68,36 @@ LLM_REQUIRED_ANSWER = (
     "This analyst is model-driven and needs an LLM key to decide whether to call tools. "
     "Set `OPENROUTER_API_KEY` or `GROQ_API_KEY` in `.env` and try again."
 )
+
+_event_emitter: contextvars.ContextVar[Optional[Callable[[Dict[str, Any]], None]]] = (
+    contextvars.ContextVar("event_emitter", default=None)
+)
+
+_NODE_LABELS = {
+    "plan": "Planning",
+    "execute": "Running tools",
+    "verify": "Verifying results",
+    "synthesize": "Writing answer",
+    "critic": "Fact-checking",
+}
+
+
+def _emit(event: Dict[str, Any]) -> None:
+    emitter = _event_emitter.get()
+    if emitter:
+        emitter(event)
+
+
+def _serialize_tool_args(args: Dict[str, Any]) -> Dict[str, Any]:
+    compact: Dict[str, Any] = {}
+    for key, value in (args or {}).items():
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            compact[key] = value
+        elif isinstance(value, dict):
+            compact[key] = {k: v for k, v in value.items() if isinstance(v, (str, int, float, bool))}
+        else:
+            compact[key] = str(value)
+    return compact
 
 
 def _invoke_tool(name: str, args: Dict[str, Any]) -> Any:
@@ -204,10 +238,14 @@ def _chart_from_result(tool_name: str, result: Any) -> Optional[Dict[str, Any]]:
 
 def plan_node(state: AgentState) -> Dict[str, Any]:
     """LLM decides relevance, whether tools are needed, and which to call."""
+    _emit({"type": "node_start", "node": "plan", "label": _NODE_LABELS["plan"],
+           "message": "Analyzing your question and deciding which tools to use…"})
     question = (state.get("question") or "").strip()
     repair = state.get("repair_context") or None
 
     if not is_llm_available():
+        _emit({"type": "node_done", "node": "plan", "status": "error",
+               "message": "LLM key is not configured"})
         return {
             "llm_plan": {"needs_tools": False, "tool_calls": [], "direct_answer": LLM_REQUIRED_ANSWER},
             "plan_steps": ["1. Planner unavailable — LLM key is not configured"],
@@ -221,6 +259,8 @@ def plan_node(state: AgentState) -> Dict[str, Any]:
             "I could not build a plan for this question. Please rephrase, or ask "
             "about churn risk, contracts, tenure, or a customer ID in this dataset."
         )
+        _emit({"type": "node_done", "node": "plan", "status": "error",
+               "message": "Planner returned an unusable response"})
         return {
             "llm_plan": {"needs_tools": False, "tool_calls": [], "direct_answer": fallback},
             "plan_steps": ["1. Planner returned an unusable response"],
@@ -232,6 +272,17 @@ def plan_node(state: AgentState) -> Dict[str, Any]:
     reasoning = plan.get("reasoning")
     if reasoning and reasoning not in steps:
         steps = [f"Reasoning: {reasoning}"] + steps
+
+    tool_calls = plan.get("tool_calls") or []
+    _emit({
+        "type": "plan",
+        "plan_steps": steps,
+        "needs_tools": bool(plan.get("needs_tools")),
+        "tool_count": len(tool_calls),
+        "tools": [c.get("tool") for c in tool_calls if c.get("tool")],
+    })
+    _emit({"type": "node_done", "node": "plan", "status": "done",
+           "message": f"Plan ready — {len(tool_calls)} tool(s) selected" if tool_calls else "Plan ready — answering directly"})
 
     return {
         "llm_plan": plan,
@@ -250,6 +301,9 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
     if not plan.get("needs_tools") or not tool_calls:
         return {"execution_trace": [], "chart_data": None}
 
+    _emit({"type": "node_start", "node": "execute", "label": _NODE_LABELS["execute"],
+           "message": f"Running {len(tool_calls)} analysis tool(s)…"})
+
     trace: List[Dict[str, Any]] = []
     chart_data = None
     for call in tool_calls:
@@ -257,6 +311,10 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
         args = (call or {}).get("args") or {}
         if not name:
             continue
+        display_name = name
+        if name == "predict_churn_risk" and args.get("overrides"):
+            display_name = "predict_churn_risk (what-if)"
+        _emit({"type": "tool_start", "tool": display_name, "args": _serialize_tool_args(args)})
         try:
             raw = _invoke_tool(name, args)
             if isinstance(raw, dict) and raw.get("error") and name != "run_restricted_pandas":
@@ -269,9 +327,6 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
                 success = True
                 result = raw
                 error = None
-            display_name = name
-            if name == "predict_churn_risk" and args.get("overrides"):
-                display_name = "predict_churn_risk (what-if)"
             trace.append({
                 "tool": display_name,
                 "input": args,
@@ -281,6 +336,8 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
             })
             if chart_data is None and success:
                 chart_data = _chart_from_result(display_name, result)
+            _emit({"type": "tool_done", "tool": display_name, "success": success and result is not None,
+                   "error": error, "has_chart": chart_data is not None})
         except Exception as exc:
             trace.append({
                 "tool": name,
@@ -289,14 +346,20 @@ def execute_node(state: AgentState) -> Dict[str, Any]:
                 "error": str(exc),
                 "success": False,
             })
+            _emit({"type": "tool_done", "tool": display_name, "success": False, "error": str(exc)})
 
+    _emit({"type": "node_done", "node": "execute", "status": "done",
+           "message": f"Completed {len(trace)} tool run(s)"})
     return {"execution_trace": trace, "chart_data": chart_data}
 
 
 def verify_node(state: AgentState) -> Dict[str, Any]:
     """If tools failed, send the error back to the planner instead of guessing."""
+    _emit({"type": "node_start", "node": "verify", "label": _NODE_LABELS["verify"],
+           "message": "Checking tool outputs for errors…"})
     plan = state.get("llm_plan") or {}
     if not plan.get("needs_tools"):
+        _emit({"type": "node_done", "node": "verify", "status": "done", "message": "No tools to verify"})
         return {"needs_replan": False}
 
     trace = state.get("execution_trace") or []
@@ -308,6 +371,10 @@ def verify_node(state: AgentState) -> Dict[str, Any]:
             {"tool": step.get("tool"), "error": step.get("error"), "input": step.get("input")}
             for step in failures
         ]
+        _emit({"type": "retry", "attempt": retry_count + 1, "failures": compact,
+               "message": f"Retrying plan (attempt {retry_count + 1}) after {len(failures)} failure(s)…"})
+        _emit({"type": "node_done", "node": "verify", "status": "retry",
+               "message": f"Re-planning after {len(failures)} failure(s)"})
         return {
             "needs_replan": True,
             "retry_count": retry_count + 1,
@@ -316,11 +383,18 @@ def verify_node(state: AgentState) -> Dict[str, Any]:
             ),
         }
 
+    if failures:
+        _emit({"type": "node_done", "node": "verify", "status": "warn",
+               "message": f"{len(failures)} tool(s) failed — proceeding with available data"})
+    else:
+        _emit({"type": "node_done", "node": "verify", "status": "done", "message": "All tools succeeded"})
     return {"needs_replan": False, "repair_context": ""}
 
 
 def synthesize_node(state: AgentState) -> Dict[str, Any]:
     """LLM writes the answer from the planner's direct reply or the tool trace."""
+    _emit({"type": "node_start", "node": "synthesize", "label": _NODE_LABELS["synthesize"],
+           "message": "Drafting narrative answer from results…"})
     question = state.get("question") or ""
     plan = state.get("llm_plan") or {}
     trace = state.get("execution_trace") or []
@@ -333,17 +407,25 @@ def synthesize_node(state: AgentState) -> Dict[str, Any]:
         direct_answer=direct if not trace else None,
     )
     if answer:
+        _emit({"type": "node_done", "node": "synthesize", "status": "done",
+               "message": "Answer draft complete"})
         return {"candidate_answer": answer}
 
     if direct:
+        _emit({"type": "node_done", "node": "synthesize", "status": "done",
+               "message": "Using direct planner answer"})
         return {"candidate_answer": str(direct)}
     if not trace:
+        _emit({"type": "node_done", "node": "synthesize", "status": "done",
+               "message": "Fallback response generated"})
         return {
             "candidate_answer": (
                 "I only analyse this telecom churn dataset. Ask about customer risk, "
                 "contracts, tenure, revenue, or a what-if on a customer ID."
             )
         }
+    _emit({"type": "node_done", "node": "synthesize", "status": "warn",
+           "message": "Could not draft narrative — see execution trace"})
     return {
         "candidate_answer": (
             "Tools ran but I could not draft a narrative. Open the execution trace for the raw results."
@@ -352,13 +434,23 @@ def synthesize_node(state: AgentState) -> Dict[str, Any]:
 
 
 def critic_node(state: AgentState) -> Dict[str, Any]:
+    _emit({"type": "node_start", "node": "critic", "label": _NODE_LABELS["critic"],
+           "message": "Verifying numeric claims against tool outputs…"})
     candidate = state.get("candidate_answer") or ""
     trace = state.get("execution_trace") or []
     report = verify_facts_against_trace(candidate, trace)
+    passed = bool(report.get("passed", True))
+    _emit({
+        "type": "critic",
+        "passed": passed,
+        "verdict": report.get("critic_verdict") or report.get("verdict") or "",
+    })
+    _emit({"type": "node_done", "node": "critic", "status": "done" if passed else "warn",
+           "message": "Fact check passed" if passed else "Fact check flagged issues"})
     return {
         "final_answer": candidate,
         "critic_report": report,
-        "verified": bool(report.get("passed", True)),
+        "verified": passed,
     }
 
 
@@ -402,14 +494,14 @@ def get_agent():
     return _AGENT_GRAPH
 
 
-def run_agent_query(question: str) -> Dict[str, Any]:
+def _try_cache_lookup(question: str) -> Optional[Dict[str, Any]]:
     normalized = (question or "").strip()
     cache_key = make_key("chat", normalized.lower())
-    ttl = int(os.getenv("CACHE_TTL_CHAT", "300") or 300)
 
     if cache_enabled():
         hit, cached = CACHE.get(cache_key)
         if hit and isinstance(cached, dict):
+            cached = dict(cached)
             cached["cached"] = True
             cached["cache_match"] = "exact"
             cached["cache_similarity"] = 1.0
@@ -422,31 +514,31 @@ def run_agent_query(question: str) -> Dict[str, Any]:
                     normalized, vector, semantic_threshold()
                 )
                 if sem_hit and isinstance(sem_value, dict):
+                    sem_value = dict(sem_value)
                     sem_value["cached"] = True
                     sem_value["cache_match"] = "semantic"
                     sem_value["cache_similarity"] = meta.get("similarity")
                     sem_value["matched_question"] = meta.get("matched_question")
                     return sem_value
+    return None
 
-    graph = get_agent()
-    initial_state: AgentState = {
-        "question": question,
-        "plan_steps": [],
-        "llm_plan": None,
-        "execution_trace": [],
-        "retry_count": 0,
-        "repair_context": "",
-        "needs_replan": False,
-        "candidate_answer": "",
-        "final_answer": "",
-        "critic_report": {},
-        "verified": False,
-        "chart_data": None,
-    }
-    final_state = graph.invoke(initial_state)
+
+def _store_cache(question: str, result: Dict[str, Any]) -> None:
+    normalized = (question or "").strip()
+    cache_key = make_key("chat", normalized.lower())
+    ttl = int(os.getenv("CACHE_TTL_CHAT", "300") or 300)
+    if cache_enabled() and result.get("answer"):
+        CACHE.set(cache_key, result, ttl)
+        if semantic_cache_enabled():
+            vector = embed_text(normalized)
+            if vector is not None:
+                SEMANTIC_CHAT.add(normalized, vector, result, ttl)
+
+
+def _build_result(question: str, final_state: Dict[str, Any]) -> Dict[str, Any]:
     plan = final_state.get("llm_plan") or {}
     trace = final_state.get("execution_trace") or []
-    result = {
+    return {
         "question": question,
         "answer": final_state.get("final_answer") or "",
         "plan_steps": final_state.get("plan_steps") or [],
@@ -460,10 +552,125 @@ def run_agent_query(question: str) -> Dict[str, Any]:
         "cache_match": None,
         "cache_similarity": None,
     }
-    if cache_enabled() and result["answer"]:
-        CACHE.set(cache_key, result, ttl)
-        if semantic_cache_enabled():
-            vector = embed_text(normalized)
-            if vector is not None:
-                SEMANTIC_CHAT.add(normalized, vector, result, ttl)
+
+
+def _initial_state(question: str) -> AgentState:
+    return {
+        "question": question,
+        "plan_steps": [],
+        "llm_plan": None,
+        "execution_trace": [],
+        "retry_count": 0,
+        "repair_context": "",
+        "needs_replan": False,
+        "candidate_answer": "",
+        "final_answer": "",
+        "critic_report": {},
+        "verified": False,
+        "chart_data": None,
+    }
+
+
+def _run_graph(question: str, event_queue: Optional[queue.Queue] = None) -> Dict[str, Any]:
+    def emit(event: Dict[str, Any]) -> None:
+        if event_queue is not None:
+            event_queue.put(event)
+
+    token = _event_emitter.set(emit)
+    try:
+        graph = get_agent()
+        final_state: Dict[str, Any] = dict(_initial_state(question))
+        for update in graph.stream(final_state, stream_mode="updates"):
+            for _node_name, state_update in update.items():
+                final_state.update(state_update)
+        return _build_result(question, final_state)
+    finally:
+        _event_emitter.reset(token)
+
+
+def run_agent_query(question: str) -> Dict[str, Any]:
+    cached = _try_cache_lookup(question)
+    if cached:
+        return cached
+
+    result = _run_graph(question)
+    _store_cache(question, result)
     return result
+
+
+def stream_agent_query(question: str) -> Generator[str, None, None]:
+    """Yield Server-Sent Events for real-time agent progress."""
+
+    def sse(payload: Dict[str, Any]) -> str:
+        return f"data: {json.dumps(payload, default=str)}\n\n"
+
+    event_queue: queue.Queue = queue.Queue()
+    result_holder: Dict[str, Any] = {}
+    error_holder: List[str] = []
+
+    def worker() -> None:
+        try:
+            event_queue.put({"type": "status", "message": "Checking response cache…"})
+            cached = _try_cache_lookup(question)
+            if cached:
+                event_queue.put({
+                    "type": "cache_hit",
+                    "cache_match": cached.get("cache_match"),
+                    "cache_similarity": cached.get("cache_similarity"),
+                    "matched_question": cached.get("matched_question"),
+                    "message": (
+                        f"Served from {'semantic' if cached.get('cache_match') == 'semantic' else 'exact'} cache"
+                    ),
+                })
+                result_holder["result"] = cached
+                return
+
+            event_queue.put({"type": "status", "message": "Starting agent pipeline…"})
+            result = _run_graph(question, event_queue=event_queue)
+            _store_cache(question, result)
+            result_holder["result"] = result
+        except Exception as exc:
+            error_holder.append(str(exc))
+        finally:
+            event_queue.put({"type": "_finished"})
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+
+    while True:
+        try:
+            event = event_queue.get(timeout=0.05)
+        except queue.Empty:
+            if not thread.is_alive() and event_queue.empty():
+                break
+            continue
+
+        if event.get("type") == "_finished":
+            break
+        yield sse(event)
+
+    if error_holder:
+        yield sse({
+            "type": "error",
+            "message": error_holder[0],
+        })
+        yield sse({
+            "type": "done",
+            "question": question,
+            "answer": f"An unexpected error occurred while processing: {error_holder[0]}",
+            "plan_steps": ["Error encountered during planning"],
+            "execution_trace": [{"error": error_holder[0], "success": False}],
+            "critic_report": {"passed": False, "verdict": "Execution Error"},
+            "verified": False,
+            "chart_data": None,
+            "tools_used": [],
+            "needs_tools": False,
+            "cached": False,
+            "cache_match": None,
+            "cache_similarity": None,
+        })
+        return
+
+    result = result_holder.get("result")
+    if result:
+        yield sse({"type": "done", **result})
